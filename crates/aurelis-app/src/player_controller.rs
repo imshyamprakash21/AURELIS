@@ -86,6 +86,10 @@ impl PlaybackSnapshot {
     pub(crate) fn queue(&self) -> &QueueSnapshot {
         &self.queue
     }
+
+    pub(crate) fn into_queue_track_ids(self) -> Vec<TrackId> {
+        self.queue.track_ids
+    }
 }
 
 /// Playback operations the CLI needs, with a fakeable seam for app tests.
@@ -450,15 +454,14 @@ impl PlayerController {
             return Err(PlayerControllerError::TrackNotFound(track_id));
         }
 
-        if self.session.queue.entries.is_empty() {
-            if let Some(current) = self
+        if self.session.queue.entries.is_empty()
+            && let Some(current) = self
                 .session
                 .current_track_id
                 .filter(|id| library.get(*id).is_some())
-            {
-                self.session.queue.entries.push(current);
-                self.session.queue.current_index = Some(0);
-            }
+        {
+            self.session.queue.entries.push(current);
+            self.session.queue.current_index = Some(0);
         }
 
         self.session.queue.entries.extend(track_ids);
@@ -618,20 +621,20 @@ impl PlaybackControlTarget for PlayerController {
     }
 
     fn pause(&mut self) {
-        if self.session.state == PlaybackStatus::Playing {
-            if let Some(session) = self.engine.as_mut() {
-                session.pause();
-                self.session.state = PlaybackStatus::Paused;
-            }
+        if self.session.state == PlaybackStatus::Playing
+            && let Some(session) = self.engine.as_mut()
+        {
+            session.pause();
+            self.session.state = PlaybackStatus::Paused;
         }
     }
 
     fn resume(&mut self) {
-        if self.session.state == PlaybackStatus::Paused {
-            if let Some(session) = self.engine.as_mut() {
-                session.resume();
-                self.session.state = PlaybackStatus::Playing;
-            }
+        if self.session.state == PlaybackStatus::Paused
+            && let Some(session) = self.engine.as_mut()
+        {
+            session.resume();
+            self.session.state = PlaybackStatus::Playing;
         }
     }
 

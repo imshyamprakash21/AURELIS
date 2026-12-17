@@ -14,8 +14,8 @@ use std::{
 use aurelis_core::audio::SpectrumSnapshot;
 use aurelis_core::library::{
     Album, Artist, Artwork, ArtworkCache, ArtworkFormat, ArtworkSource, ListeningAnalytics,
-    ListeningHistory, ListeningPlay, Lyrics, MusicLibrary, PlaylistCollection, PlaylistError,
-    PlaylistId, Track, TrackId, TrackQuery, load_lyrics_for_track,
+    ListeningHistory, ListeningPlay, Lyrics, MusicLibrary, Playlist, PlaylistCollection,
+    PlaylistError, PlaylistId, PlaylistTrack, Track, TrackId, TrackQuery, load_lyrics_for_track,
 };
 
 use crate::player_controller::{PlaybackControlTarget, PlaybackStatus, PlayerController};
@@ -138,6 +138,16 @@ pub struct PlaylistSummary {
     pub id: PlaylistId,
     pub name: String,
     pub track_count: usize,
+}
+
+impl From<&Playlist> for PlaylistSummary {
+    fn from(playlist: &Playlist) -> Self {
+        Self {
+            id: playlist.id(),
+            name: playlist.name().to_owned(),
+            track_count: playlist.len(),
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -290,7 +300,12 @@ impl DesktopApplication {
     }
 
     pub fn track(&self, track_id: TrackId) -> Option<&TrackSummary> {
-        self.tracks.iter().find(|track| track.id == track_id)
+        // Summaries are built in library iteration order on the scan worker.
+        self.tracks.get(self.library.index_of(track_id)?)
+    }
+
+    pub fn track_by_path(&self, path: &Path) -> Option<&TrackSummary> {
+        self.track(self.library.get_by_path(path)?.id())
     }
 
     pub fn albums(&self) -> &[AlbumSummary] {
@@ -310,14 +325,16 @@ impl DesktopApplication {
     }
 
     pub fn playlists(&self) -> Vec<PlaylistSummary> {
-        self.playlists
-            .iter()
-            .map(|playlist| PlaylistSummary {
-                id: playlist.id(),
-                name: playlist.name().to_owned(),
-                track_count: playlist.len(),
-            })
-            .collect()
+        self.playlists.iter().map(PlaylistSummary::from).collect()
+    }
+
+    pub fn playlist(&self, id: PlaylistId) -> Option<PlaylistSummary> {
+        self.playlists.get(id).map(PlaylistSummary::from)
+    }
+
+    /// Borrow saved paths for visible playlist rows, including missing tracks.
+    pub fn playlist_entries(&self, id: PlaylistId) -> Option<&[PlaylistTrack]> {
+        Some(self.playlists.get(id)?.tracks())
     }
 
     pub fn playlist_tracks(
@@ -568,8 +585,6 @@ impl DesktopApplication {
         }
 
         let same_library_root = self.library_root.as_deref() == Some(received.root.as_path());
-        let previous_history_error = self.listening_history_error.clone();
-        let previous_history_writable = self.listening_history_writable;
         self.player = PlayerController::new();
         self.player.set_volume(volume);
         self.library = received.library;
@@ -582,26 +597,16 @@ impl DesktopApplication {
         self.playlist_path = Some(received.root.join(".aurelis_cache").join("playlists.json"));
         self.playlists = received.playlists;
         self.playlist_error = received.playlist_error;
-        self.listening_history = if same_library_root {
-            self.listening_history.clone()
-        } else {
-            received.listening_history
-        };
-        self.listening_analytics = self.listening_history.analytics(8, 5);
+        if !same_library_root {
+            self.listening_history = received.listening_history;
+            self.listening_analytics = self.listening_history.analytics(8, 5);
+            self.listening_history_error = received.listening_history_error;
+            self.listening_history_writable = self.listening_history_error.is_none();
+        }
         let history_path = received
             .root
             .join(".aurelis_cache")
             .join("listening-history.json");
-        self.listening_history_error = if same_library_root {
-            previous_history_error
-        } else {
-            received.listening_history_error
-        };
-        self.listening_history_writable = if same_library_root {
-            previous_history_writable
-        } else {
-            self.listening_history_error.is_none()
-        };
         self.observed_session_generation = None;
         self.listening_history_epoch = self.listening_history_epoch.wrapping_add(1);
         if let Some(writer) = &self.listening_history_writer {
@@ -761,6 +766,14 @@ impl DesktopApplication {
         error
     }
 
+    pub fn current_track_id(&self) -> Option<TrackId> {
+        self.player.current_track_id()
+    }
+
+    pub fn is_playing(&self) -> bool {
+        self.player.playback_state() == PlaybackStatus::Playing
+    }
+
     pub fn playback(&self) -> PlaybackView {
         let snapshot = self.player.snapshot(&self.library);
         let state = match snapshot.state() {
@@ -775,8 +788,8 @@ impl DesktopApplication {
             state,
             position: snapshot.position(),
             duration: snapshot.duration(),
-            queue_track_ids: snapshot.queue().track_ids().to_vec(),
             current_queue_index: snapshot.queue().current_index(),
+            queue_track_ids: snapshot.into_queue_track_ids(),
             spectrum: self.player.spectrum_snapshot(),
             volume: self.player.volume(),
         }
@@ -1065,8 +1078,7 @@ fn summarize_genres(tracks: &[TrackSummary]) -> Vec<GenreSummary> {
     groups
         .into_values()
         .map(|(name, mut tracks)| {
-            tracks
-                .sort_by(|left, right| left.title.to_lowercase().cmp(&right.title.to_lowercase()));
+            tracks.sort_by_cached_key(|track| track.title.to_lowercase());
             GenreSummary {
                 name,
                 track_ids: tracks.iter().map(|track| track.id).collect(),
@@ -1090,8 +1102,7 @@ fn summarize_folders(tracks: &[TrackSummary]) -> Vec<FolderSummary> {
     groups
         .into_iter()
         .map(|(path, mut tracks)| {
-            tracks
-                .sort_by(|left, right| left.title.to_lowercase().cmp(&right.title.to_lowercase()));
+            tracks.sort_by_cached_key(|track| track.title.to_lowercase());
             let name = path
                 .file_name()
                 .map(|name| name.to_string_lossy().into_owned())
@@ -1122,14 +1133,13 @@ impl Drop for DesktopApplication {
     }
 }
 
-fn start_listening_history_writer() -> Result<
-    (
-        Sender<ListeningHistoryCommand>,
-        Receiver<ListeningHistoryWriteResult>,
-        JoinHandle<()>,
-    ),
-    String,
-> {
+type ListeningHistoryWriter = (
+    Sender<ListeningHistoryCommand>,
+    Receiver<ListeningHistoryWriteResult>,
+    JoinHandle<()>,
+);
+
+fn start_listening_history_writer() -> Result<ListeningHistoryWriter, String> {
     let (command_tx, command_rx) = mpsc::channel();
     let (result_tx, result_rx) = mpsc::channel();
     let worker = thread::Builder::new()
@@ -1154,14 +1164,13 @@ fn start_listening_history_writer() -> Result<
                             continue;
                         }
 
-                        let path_display = path.display().to_string();
                         let result = history
                             .record_play(play)
                             .and_then(|()| history.save_to_path(path.as_path()))
                             .map_err(|error| {
                                 format!(
                                     "Could not save listening history to {}: {error}",
-                                    path_display
+                                    path.display()
                                 )
                             });
                         let _ = result_tx.send(ListeningHistoryWriteResult { epoch, result });
@@ -1394,6 +1403,12 @@ mod tests {
         let entries = rescanned
             .playlist_tracks(playlist_id)
             .expect("show playlist entries after rescan");
+        let paths = rescanned.playlist_entries(playlist_id).unwrap();
+        assert!(rescanned.track_by_path(paths[0].path()).is_none());
+        assert_eq!(
+            rescanned.track_by_path(paths[1].path()).unwrap().id,
+            first.id
+        );
         assert!(entries[0].track.is_none());
         assert_eq!(
             entries[1].track.as_ref().map(|track| track.title.as_str()),

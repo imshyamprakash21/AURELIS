@@ -38,6 +38,7 @@ pub struct AudioDecoder {
     discard_until_frame: Option<u64>,
     chunk_frames: usize,
     pending_samples: VecDeque<f32>,
+    packet_buffer: Option<SampleBuffer<f32>>,
     finished: bool,
 }
 
@@ -138,6 +139,7 @@ impl AudioDecoder {
             discard_until_frame: None,
             chunk_frames,
             pending_samples: VecDeque::from(initial_samples),
+            packet_buffer: None,
             finished: false,
         })
     }
@@ -192,7 +194,7 @@ impl AudioDecoder {
 
             buffer.copy_interleaved_ref(decoded);
 
-            let samples = buffer.samples().iter().copied().collect::<Vec<f32>>();
+            let samples = buffer.samples().to_vec();
 
             return Ok((sample_rate, channels, samples));
         }
@@ -231,15 +233,15 @@ impl AudioDecoder {
     ) -> Result<std::time::Duration, Box<dyn std::error::Error>> {
         let target_frame = duration_to_frames(position, self.spec.sample_rate);
 
-        if let Some(total_frames) = self.total_frames {
-            if target_frame >= total_frames {
-                self.pending_samples.clear();
-                self.finished = true;
-                self.decoded_frame_cursor = self.start_frame.saturating_add(total_frames);
-                self.discard_until_frame = None;
+        if let Some(total_frames) = self.total_frames
+            && target_frame >= total_frames
+        {
+            self.pending_samples.clear();
+            self.finished = true;
+            self.decoded_frame_cursor = self.start_frame.saturating_add(total_frames);
+            self.discard_until_frame = None;
 
-                return Ok(frames_to_duration(total_frames, self.spec.sample_rate));
-            }
+            return Ok(frames_to_duration(total_frames, self.spec.sample_rate));
         }
 
         let time = Time::new(
@@ -312,13 +314,17 @@ impl AudioDecoder {
                 return Err("Audio format changed during decoding".into());
             }
 
-            let duration = decoded.capacity() as u64;
-
-            let mut buffer = SampleBuffer::<f32>::new(duration, decoded_spec);
+            // Symphonia reports packet capacity in frames, buffer capacity in samples.
+            let mut buffer = self
+                .packet_buffer
+                .take()
+                .filter(|buf| buf.capacity() / self.spec.channels >= decoded.frames())
+                .unwrap_or_else(|| SampleBuffer::new(decoded.capacity() as u64, decoded_spec));
 
             buffer.copy_interleaved_ref(decoded);
 
             self.append_decoded_samples(buffer.samples());
+            self.packet_buffer = Some(buffer);
         }
 
         if self.pending_samples.is_empty() {
@@ -480,6 +486,23 @@ mod tests {
                 .expect("read after end of stream")
                 .is_none()
         );
+    }
+
+    #[test]
+    fn variable_packet_lengths_do_not_leave_stale_samples_in_the_final_chunk() {
+        let directory = TemporaryDirectory::new();
+        let path = directory.path().join("multiple-packets.wav");
+        let samples: Vec<_> = (-10_000_i16..10_001).collect();
+        write_pcm_wav(&path, 44_100, &samples);
+        let mut decoder = AudioDecoder::open_with_chunk_size(&path, 511).unwrap();
+        let mut actual = Vec::new();
+        while let Some(chunk) = decoder.next_chunk().unwrap() {
+            actual.extend(chunk.samples);
+        }
+        assert_eq!(actual.len(), samples.len());
+        for (value, source) in actual.into_iter().zip(samples) {
+            assert_eq!(value, f32::from(source) / 32768.0);
+        }
     }
 
     #[test]

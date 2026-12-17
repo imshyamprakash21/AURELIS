@@ -1,4 +1,4 @@
-use aurelis_app::{DesktopPlaybackState, PlaybackView, TrackId, TrackSummary};
+use aurelis_app::{DesktopApplication, DesktopPlaybackState, PlaybackView, TrackId, TrackSummary};
 use eframe::egui::{
     self, Align, Align2, Color32, FontId, Frame, Layout, RichText, Sense, Stroke, Vec2,
 };
@@ -18,7 +18,7 @@ pub(crate) enum UniverseAction {
 
 pub(crate) fn draw(
     ui: &mut egui::Ui,
-    tracks: &[TrackSummary],
+    application: &DesktopApplication,
     playback: &PlaybackView,
     selected_track_id: Option<TrackId>,
 ) -> Option<UniverseAction> {
@@ -44,6 +44,7 @@ pub(crate) fn draw(
     );
     ui.add_space(spacing::GAP_18);
 
+    let tracks = application.tracks();
     let upcoming = upcoming_tracks(playback);
     let (canvas, _) = ui.allocate_exact_size(
         Vec2::new(ui.available_width(), UNIVERSE_CANVAS_HEIGHT),
@@ -83,7 +84,7 @@ pub(crate) fn draw(
             center,
             radius: orbit_radius,
             track_ids: upcoming,
-            tracks,
+            application,
             selected_track_id: focus_track_id,
             phase: if is_playing { time * 0.12 } else { 0.0 },
         },
@@ -142,10 +143,10 @@ pub(crate) fn draw(
         MUTED,
     );
 
-    if let Some(list_action) = draw_upcoming_list(ui, upcoming, tracks, focus_track_id) {
+    if let Some(list_action) = draw_upcoming_list(ui, upcoming, application, focus_track_id) {
         action = Some(list_action);
     }
-    if let Some(track) = focus_track_id.and_then(|id| find_track(tracks, id)) {
+    if let Some(track) = focus_track_id.and_then(|id| application.track(id)) {
         ui.add_space(spacing::GAP_10);
         Frame::new()
             .fill(SURFACE)
@@ -249,7 +250,7 @@ struct QueueOrbit<'a> {
     center: egui::Pos2,
     radius: f32,
     track_ids: &'a [TrackId],
-    tracks: &'a [TrackSummary],
+    application: &'a DesktopApplication,
     selected_track_id: Option<TrackId>,
     phase: f32,
 }
@@ -265,7 +266,7 @@ fn draw_queue_orbits(
     }
 
     for (index, track_id) in orbit.track_ids.iter().take(MAX_VISIBLE_ORBITS).enumerate() {
-        let Some(track) = find_track(orbit.tracks, *track_id) else {
+        let Some(track) = orbit.application.track(*track_id) else {
             continue;
         };
         let ring = 0.38 + (index % 3) as f32 * 0.12;
@@ -302,7 +303,7 @@ fn draw_queue_orbits(
 fn draw_upcoming_list(
     ui: &mut egui::Ui,
     upcoming: &[TrackId],
-    tracks: &[TrackSummary],
+    application: &DesktopApplication,
     selected_track_id: Option<TrackId>,
 ) -> Option<UniverseAction> {
     if upcoming.is_empty() {
@@ -321,7 +322,7 @@ fn draw_upcoming_list(
     let mut action = None;
     ui.horizontal_wrapped(|ui| {
         for (index, track_id) in upcoming.iter().take(MAX_VISIBLE_ORBITS).enumerate() {
-            let Some(track) = find_track(tracks, *track_id) else {
+            let Some(track) = application.track(*track_id) else {
                 continue;
             };
             if ui
@@ -336,10 +337,6 @@ fn draw_upcoming_list(
         }
     });
     action
-}
-
-fn find_track(tracks: &[TrackSummary], id: TrackId) -> Option<&TrackSummary> {
-    tracks.iter().find(|track| track.id == id)
 }
 
 fn upcoming_tracks(playback: &PlaybackView) -> &[TrackId] {

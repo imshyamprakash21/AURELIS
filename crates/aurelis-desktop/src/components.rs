@@ -92,6 +92,7 @@ pub(crate) fn track_row(
                                     .strong()
                                     .color(TEXT),
                             )
+                            .truncate()
                             .fill(fill)
                             .stroke(Stroke::NONE),
                         )
@@ -101,6 +102,8 @@ pub(crate) fn track_row(
                     }
 
                     ui.vertical(|ui| {
+                        ui.set_max_width((ui.available_width() - 180.0).max(1.0));
+                        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
                         ui.label(
                             RichText::new(&track.artist)
                                 .size(typography::BODY_SMALL)
@@ -151,7 +154,6 @@ pub(crate) fn track_row(
                     });
                 });
             });
-        ui.add_space(spacing::GAP_5);
     });
     action
 }

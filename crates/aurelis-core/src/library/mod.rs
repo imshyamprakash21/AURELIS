@@ -25,9 +25,11 @@ pub use scanner::{DiscoveryIssue, DiscoveryResult, is_supported_audio_file, scan
 pub use track::{Track, TrackId};
 
 use std::{
+    collections::BTreeMap,
     error::Error,
     fmt,
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 use crate::audio::AudioMetadata;
@@ -41,6 +43,8 @@ use crate::audio::AudioMetadata;
 #[derive(Debug)]
 pub struct MusicLibrary {
     tracks: Vec<Track>,
+    by_id: BTreeMap<TrackId, usize>,
+    by_path: BTreeMap<Arc<Path>, usize>,
     next_id: u64,
 }
 
@@ -49,6 +53,8 @@ impl MusicLibrary {
     pub const fn new() -> Self {
         Self {
             tracks: Vec::new(),
+            by_id: BTreeMap::new(),
+            by_path: BTreeMap::new(),
             next_id: 1,
         }
     }
@@ -72,7 +78,8 @@ impl MusicLibrary {
         let path = path.into();
         metadata.normalize();
 
-        if let Some(track) = self.tracks.iter_mut().find(|track| track.path() == path) {
+        if let Some(&index) = self.by_path.get(path.as_path()) {
+            let track = &mut self.tracks[index];
             track.replace_metadata(metadata);
             return track.id();
         }
@@ -83,21 +90,35 @@ impl MusicLibrary {
             .expect("MusicLibrary exhausted its TrackId space");
         let id = TrackId::new(self.next_id);
         self.next_id = next_id;
-        self.tracks.push(Track::new(id, path, metadata));
+        self.push_track(id, path, metadata);
 
         id
     }
 
+    // Both normal inserts and cached scans go through this, in iteration order.
+    // Cached IDs can be sparse and need not match the order of the paths.
+    fn push_track(&mut self, id: TrackId, path: PathBuf, metadata: AudioMetadata) {
+        let index = self.tracks.len();
+        let path: Arc<Path> = path.into();
+        self.by_path.insert(Arc::clone(&path), index);
+        self.by_id.insert(id, index);
+        self.tracks.push(Track::new(id, path, metadata));
+    }
+
+    /// Current position in [`Self::iter`] order. A rescan can change positions.
+    pub fn index_of(&self, id: TrackId) -> Option<usize> {
+        self.by_id.get(&id).copied()
+    }
+
     /// Find a track by its library-assigned ID.
     pub fn get(&self, id: TrackId) -> Option<&Track> {
-        self.tracks.iter().find(|track| track.id() == id)
+        self.tracks.get(self.index_of(id)?)
     }
 
     /// Find a track by its stored path, using path equality without
     /// canonicalizing or accessing the filesystem.
     pub fn get_by_path(&self, path: impl AsRef<Path>) -> Option<&Track> {
-        let path = path.as_ref();
-        self.tracks.iter().find(|track| track.path() == path)
+        self.tracks.get(*self.by_path.get(path.as_ref())?)
     }
 
     /// Iterate over tracks in insertion order.
@@ -164,12 +185,11 @@ impl MusicLibrary {
         };
 
         for path in paths {
-            let was_present = self.get_by_path(&path).is_some();
-
             match AudioMetadata::from_file(&path) {
                 Ok(metadata) => {
+                    let previous_len = self.len();
                     self.add_track(path, metadata);
-                    if was_present {
+                    if self.len() == previous_len {
                         report.updated += 1;
                     } else {
                         report.added += 1;

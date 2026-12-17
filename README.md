@@ -16,7 +16,9 @@ cargo run -p aurelis-app -- --help
 
 ## Run
 
-Launch the native desktop application with `cargo run -p aurelis-desktop`.
+For everyday playback, launch the optimized desktop build with `cargo run --release -p aurelis-desktop`. On Windows you can then open `target\release\aurelis-desktop.exe` directly. Run the Cargo command again after changing the source.
+
+For development, use `cargo run -p aurelis-desktop`.
 Use `cargo run -p aurelis-app -- --help` for the command-line diagnostic interface.
 
 ```powershell

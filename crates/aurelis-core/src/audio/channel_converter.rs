@@ -103,23 +103,9 @@ impl AudioChannelConverter {
 
                         let end = next_source_channel.min(input_channels);
 
-                        let mut sum = 0.0_f32;
-
-                        let mut count = 0usize;
-
-                        for channel in source_channel..end {
-                            sum += input_frame[channel];
-
-                            count += 1;
-                        }
-
-                        let value = if count == 0 {
-                            input_frame[source_channel.min(input_channels - 1)]
-                        } else {
-                            sum / count as f32
-                        };
-
-                        samples.push(value);
+                        // next_source_channel is always at least source_channel + 1.
+                        let sources = &input_frame[source_channel..end];
+                        samples.push(sources.iter().sum::<f32>() / sources.len() as f32);
                     }
                 }
             }
@@ -259,7 +245,11 @@ mod tests {
     fn surround_5_1_drops_the_lfe_channel() {
         let (left, right) = fold_5_1([0.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
 
-        assert_eq!((left, right), (0.0, 0.0), "LFE must not be mixed into stereo");
+        assert_eq!(
+            (left, right),
+            (0.0, 0.0),
+            "LFE must not be mixed into stereo"
+        );
     }
 
     #[test]
@@ -269,7 +259,10 @@ mod tests {
             let output = AudioChannelConverter::convert(&input, AudioSpec::new(48_000, 2)).unwrap();
 
             for sample in output.samples {
-                assert!(sample <= 1.0 + 1e-6, "{channels}-channel fold-down clipped: {sample}");
+                assert!(
+                    sample <= 1.0 + 1e-6,
+                    "{channels}-channel fold-down clipped: {sample}"
+                );
             }
         }
     }

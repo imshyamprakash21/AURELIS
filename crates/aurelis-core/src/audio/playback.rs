@@ -349,10 +349,10 @@ impl PlaybackEngine {
         let result = self.worker.as_ref().and_then(|worker| worker.try_result());
 
         if result.is_some() {
-            if let Some(worker) = self.worker.as_mut() {
-                if let Some(handle) = worker.handle.take() {
-                    let _ = handle.join();
-                }
+            if let Some(worker) = self.worker.as_mut()
+                && let Some(handle) = worker.handle.take()
+            {
+                let _ = handle.join();
             }
 
             self.worker = None;
@@ -369,10 +369,10 @@ impl PlaybackEngine {
             return;
         }
 
-        if let Some(worker) = self.worker.as_ref() {
-            if worker.send(WorkerCommand::Pause).is_ok() {
-                self.state = PlaybackState::Paused;
-            }
+        if let Some(worker) = self.worker.as_ref()
+            && worker.send(WorkerCommand::Pause).is_ok()
+        {
+            self.state = PlaybackState::Paused;
         }
     }
 
@@ -382,10 +382,10 @@ impl PlaybackEngine {
             return;
         }
 
-        if let Some(worker) = self.worker.as_ref() {
-            if worker.send(WorkerCommand::Resume).is_ok() {
-                self.state = PlaybackState::Playing;
-            }
+        if let Some(worker) = self.worker.as_ref()
+            && worker.send(WorkerCommand::Resume).is_ok()
+        {
+            self.state = PlaybackState::Playing;
         }
     }
 

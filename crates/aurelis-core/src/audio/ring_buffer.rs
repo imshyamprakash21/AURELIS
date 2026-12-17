@@ -1,5 +1,4 @@
-use std::cell::UnsafeCell;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
 /// Lock-free single-producer/single-consumer ring buffer.
 ///
@@ -10,19 +9,13 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 ///
 /// No mutexes are used.
 pub struct AudioRingBuffer {
-    buffer: Box<[UnsafeCell<f32>]>,
+    // Relaxed sample accesses preserve the bits of each f32. The index
+    // acquire/release pairs publish a complete batch to the other thread.
+    buffer: Box<[AtomicU32]>,
     capacity: usize,
     write: AtomicUsize,
     read: AtomicUsize,
 }
-
-// SAFETY: the samples live in `UnsafeCell`s and are only touched through
-// `push`/`push_mono_downmix` (the single producer) and `pop` (the single
-// consumer). The producer only writes slots the consumer has already released,
-// and the consumer only reads slots the producer has already published; the
-// hand-over is the Release store / Acquire load on the `write` and `read`
-// indices. `clear` must only run while no callback is consuming.
-unsafe impl Sync for AudioRingBuffer {}
 
 impl AudioRingBuffer {
     /// Create a new ring buffer.
@@ -31,7 +24,7 @@ impl AudioRingBuffer {
 
         Self {
             buffer: (0..capacity)
-                .map(|_| UnsafeCell::new(0.0))
+                .map(|_| AtomicU32::new(0))
                 .collect::<Vec<_>>()
                 .into_boxed_slice(),
             capacity,
@@ -65,29 +58,7 @@ impl AudioRingBuffer {
     ///
     /// Returns the number of samples successfully written.
     pub fn push(&self, input: &[f32]) -> usize {
-        let mut written = 0;
-
-        while written < input.len() {
-            let w = self.write.load(Ordering::Relaxed);
-            let r = self.read.load(Ordering::Acquire);
-
-            let next = (w + 1) % self.capacity;
-
-            if next == r {
-                break;
-            }
-
-            // SAFETY: slot `w` is free (the consumer has released it) and is
-            // not visible to the consumer until the `write` store below.
-            unsafe {
-                self.buffer[w].get().write(input[written]);
-            }
-
-            self.write.store(next, Ordering::Release);
-            written += 1;
-        }
-
-        written
+        self.push_samples(input.iter().copied())
     }
 
     /// Downmix interleaved output frames and publish them to a mono analysis
@@ -97,11 +68,22 @@ impl AudioRingBuffer {
             return 0;
         }
 
-        let requested_frames = input.len() / channels;
-        if requested_frames == 0 {
-            return 0;
-        }
+        self.push_samples(
+            input
+                .chunks_exact(channels)
+                .map(|frame| frame.iter().sum::<f32>() / channels as f32),
+        )
+    }
 
+    // A batch spans at most two contiguous slices, even across a wrap.
+    fn slots(&self, start: usize, count: usize) -> impl Iterator<Item = &AtomicU32> {
+        let first = count.min(self.capacity - start);
+        self.buffer[start..start + first]
+            .iter()
+            .chain(&self.buffer[..count - first])
+    }
+
+    fn push_samples(&self, samples: impl ExactSizeIterator<Item = f32>) -> usize {
         let write = self.write.load(Ordering::Relaxed);
         let read = self.read.load(Ordering::Acquire);
         let available = if write >= read {
@@ -109,56 +91,44 @@ impl AudioRingBuffer {
         } else {
             read - write - 1
         };
-        let frames = requested_frames.min(available);
-
-        for frame_index in 0..frames {
-            let frame_start = frame_index * channels;
-            let mono = input[frame_start..frame_start + channels]
-                .iter()
-                .sum::<f32>()
-                / channels as f32;
-            let index = (write + frame_index) % self.capacity;
-            // SAFETY: as in `push`: the slot is free and unpublished.
-            unsafe {
-                self.buffer[index].get().write(mono);
-            }
+        let count = samples.len().min(available);
+        if count == 0 {
+            return 0;
         }
 
-        if frames > 0 {
-            self.write
-                .store((write + frames) % self.capacity, Ordering::Release);
+        for (slot, sample) in self.slots(write, count).zip(samples) {
+            slot.store(sample.to_bits(), Ordering::Relaxed);
         }
-
-        frames
+        self.write
+            .store((write + count) % self.capacity, Ordering::Release);
+        count
     }
 
     /// Pop samples from the buffer.
     ///
     /// Returns the number of samples read.
     pub fn pop(&self, output: &mut [f32]) -> usize {
-        let mut read_count = 0;
-
-        while read_count < output.len() {
-            let r = self.read.load(Ordering::Relaxed);
-            let w = self.write.load(Ordering::Acquire);
-
-            if r == w {
-                break;
-            }
-
-            // SAFETY: slot `r` was published by the producer's Release store
-            // and is not reused until the `read` store below.
-            output[read_count] = unsafe { self.buffer[r].get().read() };
-
-            self.read.store((r + 1) % self.capacity, Ordering::Release);
-
-            read_count += 1;
+        let read = self.read.load(Ordering::Relaxed);
+        let write = self.write.load(Ordering::Acquire);
+        let available = if write >= read {
+            write - read
+        } else {
+            self.capacity - read + write
+        };
+        let count = output.len().min(available);
+        if count == 0 {
+            return 0;
         }
 
-        read_count
+        for (slot, sample) in self.slots(read, count).zip(output) {
+            *sample = f32::from_bits(slot.load(Ordering::Relaxed));
+        }
+        self.read
+            .store((read + count) % self.capacity, Ordering::Release);
+        count
     }
 
-    /// Remove everything.
+    /// Remove everything. Only call while the consumer is stopped.
     pub fn clear(&self) {
         let w = self.write.load(Ordering::Acquire);
         self.read.store(w, Ordering::Release);
@@ -235,6 +205,20 @@ mod tests {
         rb.pop(&mut out);
 
         assert_eq!(out, [3.0, 4.0, 5.0, 6.0, 7.0]);
+    }
+
+    #[test]
+    fn partial_batches_wrap_and_leave_unread_output_untouched() {
+        let rb = AudioRingBuffer::new(5);
+        assert_eq!(rb.push(&[1.0, 2.0, 3.0, 4.0, 5.0]), 4);
+        assert_eq!(rb.pop(&mut [0.0; 3]), 3);
+        assert_eq!(rb.push(&[5.0, 6.0, 7.0, 8.0]), 3);
+        let mut out = [-1.0; 5];
+        assert_eq!(rb.pop(&mut out), 4);
+        assert_eq!(out, [4.0, 5.0, 6.0, 7.0, -1.0]);
+        assert_eq!(rb.push(&[]), 0);
+        assert_eq!(rb.pop(&mut out), 0);
+        assert!(rb.is_empty());
     }
 
     #[test]

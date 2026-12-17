@@ -1,8 +1,4 @@
-use std::{
-    borrow::Cow,
-    ffi::OsStr,
-    path::{Path, PathBuf},
-};
+use std::{borrow::Cow, ffi::OsStr, path::Path, sync::Arc};
 
 use crate::audio::AudioMetadata;
 
@@ -27,12 +23,12 @@ impl TrackId {
 #[derive(Clone, Debug)]
 pub struct Track {
     id: TrackId,
-    path: PathBuf,
+    path: Arc<Path>,
     metadata: AudioMetadata,
 }
 
 impl Track {
-    pub(super) fn new(id: TrackId, path: PathBuf, metadata: AudioMetadata) -> Self {
+    pub(super) fn new(id: TrackId, path: Arc<Path>, metadata: AudioMetadata) -> Self {
         Self { id, path, metadata }
     }
 
@@ -55,7 +51,7 @@ impl Track {
     pub fn display_title(&self) -> Cow<'_, str> {
         display_value(
             self.metadata.title.as_deref(),
-            self.path.file_stem().and_then(OsStr::to_str),
+            || self.path.file_stem().and_then(OsStr::to_str),
             "Unknown title",
         )
     }
@@ -63,28 +59,28 @@ impl Track {
     /// Return the track artist tag, then the album artist tag, or the artist
     /// folder when the path follows the common `Artist/Album/track` layout.
     pub fn display_artist(&self) -> Cow<'_, str> {
-        let artist_folder = artist_folder(&self.path);
         let artist = non_empty(self.metadata.artist.as_deref())
             .or_else(|| non_empty(self.metadata.album_artist.as_deref()));
-        display_value(artist, artist_folder, "Unknown artist")
+        display_value(artist, || artist_folder(&self.path), "Unknown artist")
     }
 
     /// Return the album artist tag, falling back to the track artist and then
     /// the artist folder when the path follows `Artist/Album/track`.
     pub fn display_album_artist(&self) -> Cow<'_, str> {
-        let artist_folder = artist_folder(&self.path);
         let artist = non_empty(self.metadata.album_artist.as_deref())
             .or_else(|| non_empty(self.metadata.artist.as_deref()));
-        display_value(artist, artist_folder, "Unknown artist")
+        display_value(artist, || artist_folder(&self.path), "Unknown artist")
     }
     /// Return the album tag, or the containing folder as a display fallback.
     pub fn display_album(&self) -> Cow<'_, str> {
         display_value(
             self.metadata.album.as_deref(),
-            self.path
-                .parent()
-                .and_then(Path::file_name)
-                .and_then(OsStr::to_str),
+            || {
+                self.path
+                    .parent()
+                    .and_then(Path::file_name)
+                    .and_then(OsStr::to_str)
+            },
             "Unknown album",
         )
     }
@@ -106,12 +102,12 @@ fn non_empty(value: Option<&str>) -> Option<&str> {
 }
 fn display_value<'a>(
     metadata_value: Option<&'a str>,
-    path_value: Option<&'a str>,
+    path_value: impl FnOnce() -> Option<&'a str>,
     fallback: &'static str,
 ) -> Cow<'a, str> {
     metadata_value
         .filter(|value| !value.trim().is_empty())
-        .or_else(|| path_value.filter(|value| !value.trim().is_empty()))
+        .or_else(|| non_empty(path_value()))
         .map(Cow::Borrowed)
         .unwrap_or(Cow::Borrowed(fallback))
 }
@@ -122,7 +118,7 @@ mod tests {
     use std::time::Duration;
 
     fn track(path: &str, metadata: AudioMetadata) -> Track {
-        Track::new(TrackId::new(1), PathBuf::from(path), metadata)
+        Track::new(TrackId::new(1), Arc::from(Path::new(path)), metadata)
     }
 
     #[test]

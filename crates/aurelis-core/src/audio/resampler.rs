@@ -1,9 +1,6 @@
 use std::error::Error;
 
-use rubato::{
-    Fft, FixedSync, Indexing, Resampler,
-    audioadapter_buffers::direct::{SequentialSliceOfSlices, SequentialSliceOfVecs},
-};
+use rubato::{Fft, FixedSync, Indexing, Resampler, audioadapter_buffers::direct::InterleavedSlice};
 
 use super::types::{AudioSpec, PcmBuffer};
 
@@ -114,9 +111,7 @@ impl AudioResampler {
             .into());
         }
 
-        let input_channels = Self::deinterleave(input, channels);
-
-        self.run(&input_channels, input_frames, None)
+        self.run(&input.samples, None)
     }
 
     /// Resample the final, possibly short, chunk of a stream.
@@ -132,10 +127,6 @@ impl AudioResampler {
         let channels = self.input_spec.channels;
         let expected_frames = self.input_frames_next();
 
-        if input.samples.is_empty() {
-            return self.run(&vec![Vec::new(); channels], 0, Some(0));
-        }
-
         self.validate_alignment(input, channels)?;
 
         let input_frames = input.frame_count();
@@ -148,18 +139,14 @@ impl AudioResampler {
             .into());
         }
 
-        let input_channels = Self::deinterleave(input, channels);
-
-        self.run(&input_channels, input_frames, Some(input_frames))
+        self.run(&input.samples, Some(input_frames))
     }
 
     /// Drain the resampler's internal filter state.
     ///
     /// This should be called once after `process_final()`.
     pub fn flush(&mut self) -> Result<PcmBuffer, Box<dyn Error>> {
-        let channels = self.output_spec.channels;
-
-        self.run(&vec![Vec::new(); channels], 0, Some(0))
+        self.run(&[], Some(0))
     }
 
     /// Reset the internal resampler state.
@@ -170,56 +157,27 @@ impl AudioResampler {
     /// Shared implementation for normal, final, and flush processing.
     fn run(
         &mut self,
-        input_channels: &[Vec<f32>],
-        input_frames: usize,
+        input: &[f32],
         partial_len: Option<usize>,
     ) -> Result<PcmBuffer, Box<dyn Error>> {
         let channels = self.input_spec.channels;
         let expected_frames = self.input_frames_next();
 
-        /*
-         * Rubato's FixedSync::Input resampler expects the adapter to expose
-         * the complete configured input block.
-         *
-         * For a normal block:
-         *
-         *   input_frames = 4096
-         *   partial_len  = None
-         *
-         * For the final 47-frame block:
-         *
-         *   input_frames = 47
-         *   partial_len  = Some(47)
-         *
-         * The adapter still exposes 4096 frames, with the remaining
-         * frames zero-padded. Rubato then processes only the first 47
-         * frames as real input.
-         */
-
-        let mut padded_channels = vec![vec![0.0f32; expected_frames]; channels];
-
-        for channel in 0..channels {
-            let copy_frames = input_frames.min(input_channels[channel].len());
-
-            padded_channels[channel][..copy_frames]
-                .copy_from_slice(&input_channels[channel][..copy_frames]);
-        }
-
-        let input_adapter =
-            SequentialSliceOfVecs::new(&padded_channels, channels, expected_frames)?;
-
+        // FixedSync::Input requires a full adapter even for the tail. Borrow
+        // normal decoder blocks directly and pad only short blocks and flushes.
+        let mut padded;
+        let samples = if input.len() < expected_frames * channels {
+            padded = Vec::with_capacity(expected_frames * channels);
+            padded.extend_from_slice(input);
+            padded.resize(expected_frames * channels, 0.0);
+            padded.as_slice()
+        } else {
+            input
+        };
+        let input_adapter = InterleavedSlice::new(samples, channels, expected_frames)?;
         let output_frames = self.resampler.output_frames_next();
-
-        let mut output_channels = vec![vec![0.0f32; output_frames]; channels];
-
-        let mut output_slices: Vec<&mut [f32]> =
-            output_channels.iter_mut().map(Vec::as_mut_slice).collect();
-
-        let mut output_adapter = SequentialSliceOfSlices::new_mut(
-            output_slices.as_mut_slice(),
-            channels,
-            output_frames,
-        )?;
+        let mut output = vec![0.0; output_frames * channels];
+        let mut output_adapter = InterleavedSlice::new_mut(&mut output, channels, output_frames)?;
 
         let indexing = partial_len.map(|len| Indexing::new().partial_len(len));
 
@@ -229,37 +187,16 @@ impl AudioResampler {
             indexing.as_ref(),
         )?;
 
-        let mut interleaved = Vec::with_capacity(output_frames_produced * channels);
-
-        for frame in 0..output_frames_produced {
-            for channel in output_channels.iter() {
-                interleaved.push(channel[frame]);
-            }
-        }
-
-        Ok(PcmBuffer::new(self.output_spec, interleaved))
+        output.truncate(output_frames_produced * channels);
+        Ok(PcmBuffer::new(self.output_spec, output))
     }
 
     fn validate_alignment(&self, input: &PcmBuffer, channels: usize) -> Result<(), Box<dyn Error>> {
-        if input.samples.len() % channels != 0 {
+        if !input.samples.len().is_multiple_of(channels) {
             return Err("PCM sample count is not aligned to channel count".into());
         }
 
         Ok(())
-    }
-
-    fn deinterleave(input: &PcmBuffer, channels: usize) -> Vec<Vec<f32>> {
-        let input_frames = input.frame_count();
-
-        let mut input_channels = vec![Vec::<f32>::with_capacity(input_frames); channels];
-
-        for frame in input.samples.chunks_exact(channels) {
-            for (channel, &sample) in frame.iter().enumerate() {
-                input_channels[channel].push(sample);
-            }
-        }
-
-        input_channels
     }
 }
 
@@ -272,6 +209,30 @@ mod tests {
         let samples = vec![0.0f32; frames * spec.channels];
 
         PcmBuffer::new(spec, samples)
+    }
+
+    #[test]
+    fn interleaved_resampling_keeps_audio_on_its_original_channel() {
+        let input = AudioSpec::new(44_100, 2);
+        let output = AudioSpec::new(48_000, 2);
+        let mut resampler = AudioResampler::new(input, output).unwrap();
+        let mut block = test_buffer(input, resampler.input_frames_next());
+        for frame in block.samples.as_chunks_mut::<2>().0 {
+            frame[1] = 0.5;
+        }
+        let mut heard_right = false;
+        for pcm in [
+            resampler.process(&block).unwrap(),
+            resampler.flush().unwrap(),
+        ] {
+            let (frames, remainder) = pcm.samples.as_chunks::<2>();
+            assert!(remainder.is_empty());
+            for &[left, right] in frames {
+                assert_eq!(left, 0.0);
+                heard_right |= right.abs() > 0.1;
+            }
+        }
+        assert!(heard_right);
     }
 
     #[test]

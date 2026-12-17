@@ -166,7 +166,12 @@ fn normalize_optional_text(value: &mut Option<String>) {
     };
     let normalized =
         text.trim_matches(|character: char| character == '\0' || character.is_whitespace());
-    if !normalized.is_empty() {
+    if normalized.is_empty() {
+        return;
+    }
+    if normalized.len() == text.len() {
+        *value = Some(text);
+    } else {
         *value = Some(normalized.to_owned());
     }
 }
@@ -242,9 +247,10 @@ mod tests {
 
     #[test]
     fn duration_string_formats_correctly() {
-        let mut meta = AudioMetadata::default();
-
-        meta.duration = Some(Duration::from_secs(200));
+        let meta = AudioMetadata {
+            duration: Some(Duration::from_secs(200)),
+            ..AudioMetadata::default()
+        };
 
         assert_eq!(meta.duration_string(), "03:20");
     }

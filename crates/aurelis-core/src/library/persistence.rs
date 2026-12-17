@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use crate::audio::AudioMetadata;
 
 use super::{
-    DiscoveryIssue, MetadataIssue, MusicLibrary, ScanIssue, ScanReport, Track, TrackId,
+    DiscoveryIssue, MetadataIssue, MusicLibrary, ScanIssue, ScanReport, TrackId,
     scanner::scan_directory,
 };
 
@@ -71,22 +71,23 @@ pub(super) fn scan_directory_cached(library: &mut MusicLibrary, root: &Path) -> 
         ..ScanReport::default()
     };
     let mut incomplete_scan = !report.issues.is_empty();
-    let cached_tracks = read_index(&index_path)
+    let disk_cache = read_index(&index_path)
         .ok()
-        .filter(|tracks| tracks.iter().all(|track| track.path.starts_with(root)))
-        .unwrap_or_else(|| {
-            library
-                .tracks
-                .iter()
-                .filter(|track| track.path().starts_with(root))
-                .map(|track| CachedTrack {
-                    id: track.id().value(),
-                    path: track.path().to_path_buf(),
-                    stamp: None,
-                    metadata: track.metadata().clone(),
-                })
-                .collect()
-        });
+        .filter(|tracks| tracks.iter().all(|track| track.path.starts_with(root)));
+    let mut index_changed = disk_cache.is_none();
+    let cached_tracks = disk_cache.unwrap_or_else(|| {
+        library
+            .tracks
+            .iter()
+            .filter(|track| track.path().starts_with(root))
+            .map(|track| CachedTrack {
+                id: track.id().value(),
+                path: track.path().to_path_buf(),
+                stamp: None,
+                metadata: track.metadata().clone(),
+            })
+            .collect()
+    });
     let mut cached_by_path: BTreeMap<PathBuf, CachedTrack> = cached_tracks
         .into_iter()
         .map(|track| (track.path.clone(), track))
@@ -97,8 +98,7 @@ pub(super) fn scan_directory_cached(library: &mut MusicLibrary, root: &Path) -> 
         .map(|track| track.id)
         .max()
         .unwrap_or(0);
-    let mut next_id = max_id.checked_add(1).unwrap_or(u64::MAX);
-    let mut tracks = Vec::with_capacity(report.discovered);
+    let mut next_id = max_id.saturating_add(1);
     let mut updated_index = Vec::with_capacity(report.discovered);
 
     for path in discovery.paths {
@@ -113,7 +113,7 @@ pub(super) fn scan_directory_cached(library: &mut MusicLibrary, root: &Path) -> 
                     message: error.to_string(),
                 }));
                 if let Some(previous) = previous {
-                    push_cached_track(&mut tracks, &mut updated_index, previous);
+                    updated_index.push(previous);
                 }
                 continue;
             }
@@ -121,31 +121,20 @@ pub(super) fn scan_directory_cached(library: &mut MusicLibrary, root: &Path) -> 
 
         if let Some(previous) = previous {
             if stamp.is_some() && previous.stamp == stamp {
-                push_cached_track(
-                    &mut tracks,
-                    &mut updated_index,
-                    CachedTrack {
-                        path,
-                        stamp,
-                        ..previous
-                    },
-                );
+                index_changed |= previous.path.as_os_str() != path.as_os_str();
+                updated_index.push(CachedTrack { path, ..previous });
                 continue;
             }
 
             match AudioMetadata::from_file(&path) {
                 Ok(metadata) => {
                     report.updated += 1;
-                    push_cached_track(
-                        &mut tracks,
-                        &mut updated_index,
-                        CachedTrack {
-                            id: previous.id,
-                            path,
-                            stamp,
-                            metadata,
-                        },
-                    );
+                    updated_index.push(CachedTrack {
+                        id: previous.id,
+                        path,
+                        stamp,
+                        metadata,
+                    });
                 }
                 Err(source) => {
                     report.failed += 1;
@@ -153,7 +142,7 @@ pub(super) fn scan_directory_cached(library: &mut MusicLibrary, root: &Path) -> 
                         path: path.clone(),
                         source,
                     }));
-                    push_cached_track(&mut tracks, &mut updated_index, previous);
+                    updated_index.push(previous);
                 }
             }
         } else {
@@ -169,16 +158,12 @@ pub(super) fn scan_directory_cached(library: &mut MusicLibrary, root: &Path) -> 
                         continue;
                     };
                     report.added += 1;
-                    push_cached_track(
-                        &mut tracks,
-                        &mut updated_index,
-                        CachedTrack {
-                            id,
-                            path,
-                            stamp,
-                            metadata,
-                        },
-                    );
+                    updated_index.push(CachedTrack {
+                        id,
+                        path,
+                        stamp,
+                        metadata,
+                    });
                 }
                 Err(source) => {
                     report.failed += 1;
@@ -193,20 +178,32 @@ pub(super) fn scan_directory_cached(library: &mut MusicLibrary, root: &Path) -> 
     // Keep cached entries from unreadable subdirectories until a complete
     // directory pass can confirm that those files were removed.
     if incomplete_scan {
-        for previous in cached_by_path.into_values() {
-            push_cached_track(&mut tracks, &mut updated_index, previous);
-        }
+        updated_index.extend(cached_by_path.into_values());
+    } else {
+        index_changed |= !cached_by_path.is_empty();
     }
 
-    tracks.sort_by(|left, right| left.path().cmp(right.path()));
     updated_index.sort_by(|left, right| left.path.cmp(&right.path));
-    library.tracks = tracks;
-    library.next_id = next_id;
-
-    if !root_failed {
-        let _ = save_index(&index_path, &updated_index);
+    for track in &mut updated_index {
+        track.metadata.normalize();
+    }
+    let mut index = LibraryIndex {
+        version: INDEX_VERSION,
+        checksum: 0,
+        tracks: updated_index,
+    };
+    if !root_failed && (index_changed || report.added != 0 || report.updated != 0) {
+        let _ = save_index(&index_path, &mut index);
     }
 
+    // Move the validated records into the library after serialization so a scan
+    // never needs a second copy of all the track metadata.
+    *library = MusicLibrary::new();
+    library.next_id = next_id;
+    library.tracks.reserve(index.tracks.len());
+    for track in index.tracks {
+        library.push_track(TrackId::new(track.id), track.path, track.metadata);
+    }
     report
 }
 
@@ -214,20 +211,6 @@ fn allocate_id(next_id: &mut u64) -> Option<u64> {
     let id = *next_id;
     *next_id = id.checked_add(1)?;
     Some(id)
-}
-
-fn push_cached_track(
-    tracks: &mut Vec<Track>,
-    index: &mut Vec<CachedTrack>,
-    mut cached: CachedTrack,
-) {
-    cached.metadata.normalize();
-    tracks.push(Track::new(
-        TrackId::new(cached.id),
-        cached.path.clone(),
-        cached.metadata.clone(),
-    ));
-    index.push(cached);
 }
 
 fn read_index(path: &Path) -> io::Result<Vec<CachedTrack>> {
@@ -257,23 +240,19 @@ fn read_index(path: &Path) -> io::Result<Vec<CachedTrack>> {
         if track.id == 0 || track.id == u64::MAX || !ids.insert(track.id) {
             return Err(invalid_data("library index contains an invalid track ID"));
         }
-        if !paths.insert(track.path.clone()) {
+        if !paths.insert(&track.path) {
             return Err(invalid_data("library index contains a duplicate path"));
         }
     }
     Ok(index.tracks)
 }
 
-fn save_index(path: &Path, tracks: &[CachedTrack]) -> io::Result<()> {
-    if tracks.len() > MAX_TRACKS {
+fn save_index(path: &Path, index: &mut LibraryIndex) -> io::Result<()> {
+    if index.tracks.len() > MAX_TRACKS {
         return Err(invalid_data("library index contains too many tracks"));
     }
-    let index = LibraryIndex {
-        version: INDEX_VERSION,
-        checksum: tracks_checksum(tracks)?,
-        tracks: tracks.to_vec(),
-    };
-    let bytes = serde_json::to_vec(&index)
+    index.checksum = tracks_checksum(&index.tracks)?;
+    let bytes = serde_json::to_vec(index)
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
     if bytes.len() as u64 > MAX_INDEX_BYTES {
         return Err(invalid_data("library index exceeds the size limit"));
@@ -442,6 +421,56 @@ mod tests {
         assert_eq!(changed_report.updated, 1);
         assert_eq!(track.id(), id);
         assert_eq!(track.metadata().sample_rate, Some(48_000));
+    }
+
+    #[test]
+    fn unchanged_scan_leaves_index_untouched_but_removals_are_saved() {
+        let directory = TestDirectory::new();
+        let path = directory.path().join("song.wav");
+        let index = directory.path().join(".aurelis_cache/library-index.json");
+        write_wav(&path, 44_100, 8);
+        let mut library = MusicLibrary::new();
+        library.scan_directory_cached(directory.path());
+        fs::File::options()
+            .write(true)
+            .open(&index)
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH + Duration::from_secs(1_000_000_000))
+            .unwrap();
+        let modified = fs::metadata(&index).unwrap().modified().unwrap();
+        library.scan_directory_cached(directory.path());
+        assert_eq!(fs::metadata(&index).unwrap().modified().unwrap(), modified);
+
+        fs::remove_file(path).unwrap();
+        library.scan_directory_cached(directory.path());
+        assert!(library.is_empty());
+        assert!(read_index(&index).unwrap().is_empty());
+    }
+
+    #[test]
+    fn cached_rescan_rebuilds_both_lookups_in_new_path_order() {
+        let directory = TestDirectory::new();
+        let last = directory.path().join("z.wav");
+        let first = directory.path().join("a.wav");
+        let mut library = MusicLibrary::new();
+        write_wav(&last, 44_100, 8);
+        library.scan_directory_cached(directory.path());
+        let last_id = library.get_by_path(&last).unwrap().id();
+
+        write_wav(&first, 48_000, 8);
+        library.scan_directory_cached(directory.path());
+        let first_id = library.get_by_path(&first).unwrap().id();
+        assert_eq!(library.index_of(first_id), Some(0));
+        assert_eq!(library.index_of(last_id), Some(1));
+        assert_eq!(library.get(last_id).unwrap().path(), last);
+        assert_eq!(library.add_track(&last, AudioMetadata::default()), last_id);
+        assert_eq!(library.len(), 2);
+
+        fs::remove_file(&last).unwrap();
+        library.scan_directory_cached(directory.path());
+        assert!(library.get_by_path(&last).is_none());
+        assert!(library.get(last_id).is_none());
+        assert_eq!(library.get(first_id).unwrap().path(), first);
     }
 
     #[test]

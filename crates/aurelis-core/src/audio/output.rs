@@ -1,9 +1,9 @@
 use std::error::Error;
-use std::time::Duration;
 use std::sync::{
     Arc,
     atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering},
 };
+use std::time::Duration;
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 
@@ -454,8 +454,8 @@ fn fill_output_with_analysis(
 
     let read = buffer.pop(output);
 
-    if channels > 0 {
-        played_frames.fetch_add((read / channels) as u64, Ordering::Relaxed);
+    if let Some(frames) = read.checked_div(channels) {
+        played_frames.fetch_add(frames as u64, Ordering::Relaxed);
 
         if read > 0 {
             let requested_volume = f32::from_bits(analysis.volume.load(Ordering::Relaxed));
@@ -464,11 +464,18 @@ fn fill_output_with_analysis(
             } else {
                 1.0
             };
-            let volume_step = (target_volume - *analysis.current_volume) / read as f32;
-            for (index, sample) in output[..read].iter_mut().enumerate() {
-                *sample *= *analysis.current_volume + volume_step * (index + 1) as f32;
+            let current = *analysis.current_volume;
+            if current != target_volume {
+                let volume_step = (target_volume - current) / read as f32;
+                for (index, sample) in output[..read].iter_mut().enumerate() {
+                    *sample *= current + volume_step * (index + 1) as f32;
+                }
+                *analysis.current_volume = target_volume;
+            } else if current != 1.0 {
+                for sample in &mut output[..read] {
+                    *sample *= current;
+                }
             }
-            *analysis.current_volume = target_volume;
         }
 
         if let Some(spectrum_buffer) = analysis.spectrum_buffer {
@@ -755,7 +762,10 @@ mod tests {
             ErrorKind::DeviceChanged,
             ErrorKind::RealtimeDenied,
         ] {
-            assert!(!is_fatal_stream_error(kind), "{kind:?} should not abort playback");
+            assert!(
+                !is_fatal_stream_error(kind),
+                "{kind:?} should not abort playback"
+            );
         }
 
         for kind in [
@@ -765,7 +775,10 @@ mod tests {
             ErrorKind::BackendError,
             ErrorKind::Other,
         ] {
-            assert!(is_fatal_stream_error(kind), "{kind:?} must trigger a rebuild");
+            assert!(
+                is_fatal_stream_error(kind),
+                "{kind:?} must trigger a rebuild"
+            );
         }
     }
 }

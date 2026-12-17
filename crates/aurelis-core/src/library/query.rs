@@ -1,4 +1,4 @@
-use std::{cmp::Ordering, time::Duration};
+use std::{cmp::Reverse, time::Duration};
 
 use super::Track;
 
@@ -141,26 +141,74 @@ impl TrackQuery {
 }
 
 pub(super) fn execute<'a>(tracks: &'a [Track], query: &TrackQuery) -> Vec<&'a Track> {
+    let terms = query
+        .search
+        .as_deref()
+        .map(|text| text.split_whitespace().collect::<Vec<_>>());
+    if terms.as_ref().is_some_and(Vec::is_empty) {
+        return Vec::new();
+    }
+    let mut searchable = String::new();
     let mut matching: Vec<_> = tracks
         .iter()
-        .filter(|track| matches(track, query))
+        .filter(|track| matches_filters(track, query))
+        .filter(|track| {
+            terms
+                .as_deref()
+                .is_none_or(|terms| matches_search(track, terms, &mut searchable))
+        })
         .collect();
 
-    matching.sort_by(|left, right| compare_tracks(left, right, query));
+    let order = query.sort_order;
+    match query.sort_key {
+        SortKey::Title => sort_text(&mut matching, order, |t| {
+            Some(normalize(&t.display_title()))
+        }),
+        SortKey::Artist => sort_text(&mut matching, order, |t| {
+            Some(normalize(&t.display_artist()))
+        }),
+        SortKey::Album => sort_text(&mut matching, order, |t| {
+            Some(normalize(&t.display_album()))
+        }),
+        SortKey::Year => sort_text(&mut matching, order, |t| {
+            t.metadata().year.as_deref().map(normalize)
+        }),
+        SortKey::TrackNumber => sort_values(&mut matching, order, |t| t.metadata().track),
+        SortKey::DiscNumber => sort_values(&mut matching, order, |t| {
+            (t.metadata().disc, t.metadata().track)
+        }),
+        SortKey::Duration => sort_values(&mut matching, order, |t| t.metadata().duration),
+        SortKey::Path => sort_values(&mut matching, order, Track::path),
+    }
     matching
 }
 
-fn matches(track: &Track, query: &TrackQuery) -> bool {
+// Fold text only once per match. Track IDs always break ties in ascending order.
+fn sort_text(tracks: &mut [&Track], order: SortOrder, key: impl Fn(&Track) -> Option<String>) {
+    match order {
+        SortOrder::Ascending => tracks.sort_by_cached_key(|t| (key(t), t.id())),
+        SortOrder::Descending => tracks.sort_by_cached_key(|t| (Reverse(key(t)), t.id())),
+    }
+}
+
+fn sort_values<'a, K: Ord>(
+    tracks: &mut [&'a Track],
+    order: SortOrder,
+    key: impl Fn(&'a Track) -> K,
+) {
+    match order {
+        SortOrder::Ascending => tracks.sort_unstable_by_key(|t| (key(t), t.id())),
+        SortOrder::Descending => tracks.sort_unstable_by_key(|t| (Reverse(key(t)), t.id())),
+    }
+}
+
+fn matches_filters(track: &Track, query: &TrackQuery) -> bool {
     let metadata = track.metadata();
 
     query
-        .search
+        .artist
         .as_deref()
-        .is_none_or(|search| matches_search(track, search))
-        && query
-            .artist
-            .as_deref()
-            .is_none_or(|artist| normalize(&track.display_artist()) == artist)
+        .is_none_or(|artist| normalize(&track.display_artist()) == artist)
         && query
             .album_artist
             .as_deref()
@@ -193,70 +241,21 @@ fn matches(track: &Track, query: &TrackQuery) -> bool {
         })
 }
 
-fn matches_search(track: &Track, search: &str) -> bool {
-    let search_terms: Vec<_> = search.split_whitespace().collect();
-    if search_terms.is_empty() {
-        return false;
-    }
-
+fn matches_search(track: &Track, terms: &[&str], searchable: &mut String) -> bool {
+    searchable.clear();
     let metadata = track.metadata();
-    let display_title = track.display_title();
-    let display_artist = track.display_artist();
-    let display_album = track.display_album();
-
-    let mut searchable = String::with_capacity(128);
-    for value in [
-        metadata.title.as_deref(),
-        metadata.artist.as_deref(),
-        metadata.album.as_deref(),
-        metadata.album_artist.as_deref(),
-        metadata.genre.as_deref(),
-    ]
-    .into_iter()
-    .flatten()
-    .chain([
-        display_title.as_ref(),
-        display_artist.as_ref(),
-        display_album.as_ref(),
-    ]) {
-        append_search_field(&mut searchable, value);
+    // Display values already include the tags when present, plus the fallbacks.
+    append_search_field(searchable, &track.display_title());
+    append_search_field(searchable, &track.display_artist());
+    append_search_field(searchable, &track.display_album());
+    if let Some(artist) = &metadata.album_artist {
+        append_search_field(searchable, artist);
     }
-
-    search_terms.into_iter().all(|term| {
-        searchable
-            .split_whitespace()
-            .any(|word| word.contains(term))
-    })
-}
-
-fn compare_tracks(left: &Track, right: &Track, query: &TrackQuery) -> Ordering {
-    let comparison = match query.sort_key {
-        SortKey::Title => compare_folded(&left.display_title(), &right.display_title()),
-        SortKey::Artist => compare_folded(&left.display_artist(), &right.display_artist()),
-        SortKey::Album => compare_folded(&left.display_album(), &right.display_album()),
-        SortKey::Year => compare_optional_folded(
-            left.metadata().year.as_deref(),
-            right.metadata().year.as_deref(),
-        ),
-        SortKey::TrackNumber => compare_optional(&left.metadata().track, &right.metadata().track),
-        SortKey::DiscNumber => compare_optional(&left.metadata().disc, &right.metadata().disc)
-            .then_with(|| compare_optional(&left.metadata().track, &right.metadata().track)),
-        SortKey::Duration => {
-            compare_optional(&left.metadata().duration, &right.metadata().duration)
-        }
-        SortKey::Path => left.path().cmp(right.path()),
-    };
-
-    let comparison = match query.sort_order {
-        SortOrder::Ascending => comparison,
-        SortOrder::Descending => comparison.reverse(),
-    };
-
-    comparison.then_with(|| left.id().cmp(&right.id()))
-}
-
-fn compare_folded(left: &str, right: &str) -> Ordering {
-    normalize(left).cmp(&normalize(right))
+    if let Some(genre) = &metadata.genre {
+        append_search_field(searchable, genre);
+    }
+    // Terms contain no spaces, so a match cannot cross a word boundary.
+    terms.iter().all(|term| searchable.contains(term))
 }
 
 fn normalize(value: &str) -> String {
@@ -279,19 +278,6 @@ fn append_search_field(normalized: &mut String, value: &str) {
     }
     if !normalized.is_empty() && !normalized.ends_with(' ') {
         normalized.push(' ');
-    }
-}
-
-fn compare_optional<T: Ord>(left: &Option<T>, right: &Option<T>) -> Ordering {
-    left.cmp(right)
-}
-
-fn compare_optional_folded(left: Option<&str>, right: Option<&str>) -> Ordering {
-    match (left, right) {
-        (None, None) => Ordering::Equal,
-        (None, Some(_)) => Ordering::Less,
-        (Some(_), None) => Ordering::Greater,
-        (Some(left), Some(right)) => compare_folded(left, right),
     }
 }
 
@@ -337,6 +323,27 @@ mod tests {
             .iter()
             .map(|track| track.display_title().into_owned())
             .collect()
+    }
+
+    #[test]
+    fn search_matches_fallbacks_and_keeps_terms_within_one_track() {
+        let mut library = MusicLibrary::new();
+        let id = library.add_track("Björk/Debut/Big-Time.wav", AudioMetadata::default());
+        library.add_track("Other/Album/Later.wav", AudioMetadata::default());
+
+        let matches = library.query(&TrackQuery::new().search("TIME björk deb"));
+        assert_eq!(matches.len(), 1);
+        assert_eq!(matches[0].id(), id);
+        assert!(
+            library
+                .query(&TrackQuery::new().search("big later"))
+                .is_empty()
+        );
+        assert!(
+            library
+                .query(&TrackQuery::new().search("bigtime"))
+                .is_empty()
+        );
     }
 
     fn sorting_library() -> MusicLibrary {

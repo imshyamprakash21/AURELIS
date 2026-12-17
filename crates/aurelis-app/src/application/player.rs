@@ -431,33 +431,33 @@ pub(crate) fn run_playback_controls<T: PlaybackControlTarget>(
         if current_track_id != observed_track_id {
             finish_position_line(position_line_width)?;
 
-            if let Some(library) = library {
-                if let Some(snapshot) = engine.playback_snapshot(Some(library)) {
-                    print_event("Track changed.");
+            if let Some(library) = library
+                && let Some(snapshot) = engine.playback_snapshot(Some(library))
+            {
+                print_event("Track changed.");
 
-                    println!();
+                println!();
 
-                    let artwork = artwork_display_for_track(
-                        library,
-                        snapshot.current_track_id(),
-                        &mut artwork_cache,
-                    );
-                    print_now_playing(library, &snapshot, &artwork);
+                let artwork = artwork_display_for_track(
+                    library,
+                    snapshot.current_track_id(),
+                    &mut artwork_cache,
+                );
+                print_now_playing(library, &snapshot, &artwork);
 
-                    println!();
+                println!();
 
-                    print_progress(&snapshot);
+                print_progress(&snapshot);
 
-                    println!();
+                println!();
 
-                    print_queue(library, &snapshot);
+                print_queue(library, &snapshot);
 
-                    println!();
+                println!();
 
-                    print_queue_position(library, &snapshot);
+                print_queue_position(library, &snapshot);
 
-                    println!();
-                }
+                println!();
             }
 
             observed_track_id = current_track_id;

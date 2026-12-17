@@ -11,7 +11,7 @@
 //! source rate AURELIS cares about.
 
 use std::f64::consts::PI;
-use std::io::Write;
+use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 
 use aurelis_core::audio::AudioSpec;
@@ -26,7 +26,7 @@ const TOLERANCE_FRAMES: i64 = 16;
 fn write_wav(path: &Path, rate: u32, frames: usize, freq: f64) {
     let channels = 2u16;
     let data_len = (frames * channels as usize * 2) as u32;
-    let mut f = std::fs::File::create(path).unwrap();
+    let mut f = BufWriter::new(std::fs::File::create(path).unwrap());
 
     f.write_all(b"RIFF").unwrap();
     f.write_all(&(36 + data_len).to_le_bytes()).unwrap();
@@ -35,7 +35,8 @@ fn write_wav(path: &Path, rate: u32, frames: usize, freq: f64) {
     f.write_all(&1u16.to_le_bytes()).unwrap(); // PCM
     f.write_all(&channels.to_le_bytes()).unwrap();
     f.write_all(&rate.to_le_bytes()).unwrap();
-    f.write_all(&(rate * channels as u32 * 2).to_le_bytes()).unwrap();
+    f.write_all(&(rate * channels as u32 * 2).to_le_bytes())
+        .unwrap();
     f.write_all(&(channels * 2).to_le_bytes()).unwrap();
     f.write_all(&16u16.to_le_bytes()).unwrap();
     f.write_all(b"data").unwrap();
@@ -48,6 +49,7 @@ fn write_wav(path: &Path, rate: u32, frames: usize, freq: f64) {
             f.write_all(&s.to_le_bytes()).unwrap();
         }
     }
+    f.flush().unwrap();
 }
 
 /// Same loop as playback_worker. Returns the left channel.
@@ -59,7 +61,9 @@ fn run_pipeline(path: &Path, do_flush: bool) -> Vec<f32> {
 
     let mut left = Vec::new();
     let mut take_left = |samples: &[f32]| {
-        left.extend(samples.chunks_exact(2).map(|frame| frame[0]));
+        let (frames, remainder) = samples.as_chunks::<2>();
+        assert!(remainder.is_empty());
+        left.extend(frames.iter().map(|frame| frame[0]));
     };
 
     while let Some(chunk) = decoder.next_chunk().unwrap() {
@@ -79,11 +83,15 @@ fn run_pipeline(path: &Path, do_flush: bool) -> Vec<f32> {
 }
 
 fn onset(buf: &[f32]) -> usize {
-    buf.iter().position(|x| x.abs() > 0.1).expect("no audio found")
+    buf.iter()
+        .position(|x| x.abs() > 0.1)
+        .expect("no audio found")
 }
 
 fn last_audible(buf: &[f32]) -> usize {
-    buf.iter().rposition(|x| x.abs() > 0.1).expect("no audio found")
+    buf.iter()
+        .rposition(|x| x.abs() > 0.1)
+        .expect("no audio found")
 }
 
 fn temp_wav(name: &str) -> PathBuf {
@@ -126,7 +134,11 @@ fn final_chunk_and_flush_preserve_the_whole_tail() {
         );
 
         // Resampler start-up delay should stay tiny (well under 5 ms).
-        assert!(onset(&out) < 240, "{label}: audio starts late at {}", onset(&out));
+        assert!(
+            onset(&out) < 240,
+            "{label}: audio starts late at {}",
+            onset(&out)
+        );
     }
 }
 

@@ -16,8 +16,8 @@ use crate::universe::{self, UniverseAction};
 use aurelis_app::{
     AlbumSummary, ArtistSummary, ArtworkImageFormat, ArtworkView, ArtworkVisual,
     DesktopApplication, DesktopPlaybackState, FolderSummary, GenreSummary, LibraryScanSummary,
-    LibrarySearchResults, Lyrics, PlaybackView, PlaylistId, PlaylistTrackSummary,
-    SPECTRUM_BAND_COUNT, SpectrumSnapshot, TrackId, TrackSummary,
+    LibrarySearchResults, Lyrics, PlaybackView, PlaylistId, SPECTRUM_BAND_COUNT, SpectrumSnapshot,
+    TrackId, TrackSummary,
 };
 use eframe::egui::{self, Align, Color32, ColorImage, Frame, Layout, RichText, Stroke, Vec2};
 
@@ -242,6 +242,7 @@ pub(crate) struct AurelisDesktop {
     pending_delete_playlist: Option<PlaylistId>,
     playlist_add_target: Option<PlaylistId>,
     playlist_add_search: String,
+    playlist_add_results: Vec<TrackSummary>,
     universe_selected_track: Option<TrackId>,
     message: Option<BannerMessage>,
     artwork_track: Option<TrackId>,
@@ -280,6 +281,7 @@ impl AurelisDesktop {
             pending_delete_playlist: None,
             playlist_add_target: None,
             playlist_add_search: String::new(),
+            playlist_add_results: Vec::new(),
             universe_selected_track: None,
             message: Some(BannerMessage {
                 text: "Choose a local music folder to build your library.".to_owned(),
@@ -378,6 +380,7 @@ impl AurelisDesktop {
     }
 
     fn accept_scan(&mut self, summary: LibraryScanSummary) {
+        self.search_results = LibrarySearchResults::default();
         self.search_results_stale = true;
         self.selected_collection = None;
         self.selected_playlist = None;
@@ -385,6 +388,7 @@ impl AurelisDesktop {
         self.pending_delete_playlist = None;
         self.playlist_add_target = None;
         self.playlist_add_search.clear();
+        self.playlist_add_results.clear();
         self.universe_selected_track = None;
         self.artwork_visual_cache.clear();
         let mut message = format!(
@@ -422,7 +426,7 @@ impl AurelisDesktop {
         self.sync_lyrics();
     }
     fn sync_artwork(&mut self, context: &egui::Context) {
-        let current_track = self.application.playback().current_track_id;
+        let current_track = self.application.current_track_id();
         if current_track != self.artwork_track {
             self.artwork_track = current_track;
             self.artwork_request_for = None;
@@ -479,7 +483,7 @@ impl AurelisDesktop {
     }
 
     fn sync_lyrics(&mut self) {
-        let current_track = self.application.playback().current_track_id;
+        let current_track = self.application.current_track_id();
         if current_track != self.lyrics_track {
             self.lyrics_track = current_track;
             self.lyrics_request_for = None;
@@ -711,8 +715,7 @@ impl AurelisDesktop {
         let playback = self.application.playback();
         let current_track = playback
             .current_track_id
-            .and_then(|id| self.application.track(id))
-            .cloned();
+            .and_then(|id| self.application.track(id));
         let mut action = None;
         let mut volume = playback.volume;
         let mut volume_changed = false;
@@ -975,6 +978,9 @@ impl AurelisDesktop {
         );
         if search_response.changed() {
             self.search_results_stale = true;
+            if self.library_search.trim().is_empty() {
+                self.search_results = LibrarySearchResults::default();
+            }
             self.selected_collection = None;
         }
 
@@ -996,7 +1002,7 @@ impl AurelisDesktop {
                 .strong()
                 .color(TEXT),
             );
-            let current_track = self.application.playback().current_track_id;
+            let current_track = self.application.current_track_id();
             if let Some(collection) = self.selected_collection.as_ref() {
                 if ui.button("← Back to search results").clicked() {
                     self.selected_collection = None;
@@ -1055,7 +1061,7 @@ impl AurelisDesktop {
                 self.selected_collection = None;
                 return;
             }
-            let current_track = self.application.playback().current_track_id;
+            let current_track = self.application.current_track_id();
             let selected_action = if let Some(collection) = self.selected_collection.as_ref() {
                 section_heading(ui, &collection.title);
                 ui.label(
@@ -1076,7 +1082,7 @@ impl AurelisDesktop {
         match self.library_section {
             LibrarySection::Home => self.draw_library_home(ui),
             LibrarySection::Tracks => {
-                let current_track = self.application.playback().current_track_id;
+                let current_track = self.application.current_track_id();
                 if let Some(action) =
                     render_track_list(ui, self.application.tracks(), current_track)
                 {
@@ -1279,12 +1285,7 @@ impl AurelisDesktop {
     }
 
     fn draw_playlist_detail(&mut self, ui: &mut egui::Ui, playlist_id: PlaylistId) {
-        let Some(playlist) = self
-            .application
-            .playlists()
-            .into_iter()
-            .find(|playlist| playlist.id == playlist_id)
-        else {
+        let Some(playlist) = self.application.playlist(playlist_id) else {
             self.selected_playlist = None;
             empty_state(ui, "Playlist unavailable", "Open another playlist.");
             return;
@@ -1341,25 +1342,7 @@ impl AurelisDesktop {
             });
         });
 
-        let entries = match self.application.playlist_tracks(playlist_id) {
-            Ok(entries) => entries,
-            Err(error) => {
-                draw_message(
-                    ui,
-                    &BannerMessage {
-                        text: error,
-                        tone: MessageTone::Error,
-                    },
-                );
-                return;
-            }
-        };
-        if let Some(action) = render_playlist_track_rows(
-            ui,
-            playlist_id,
-            &entries,
-            self.application.playback().current_track_id,
-        ) {
+        if let Some(action) = render_playlist_track_rows(ui, playlist_id, &self.application) {
             match action {
                 PlaylistTrackAction::Play(track_id) => self.play_selected_track(track_id),
                 PlaylistTrackAction::Queue(track_id) => {
@@ -1407,22 +1390,11 @@ impl AurelisDesktop {
             self.playlist_add_target = None;
             return;
         }
-        let Some(playlist) = self
-            .application
-            .playlists()
-            .into_iter()
-            .find(|playlist| playlist.id == playlist_id)
-        else {
+        let Some(playlist) = self.application.playlist(playlist_id) else {
             self.playlist_add_target = None;
             return;
         };
 
-        let search = self.playlist_add_search.trim().to_owned();
-        let tracks = if search.is_empty() {
-            self.application.tracks().to_vec()
-        } else {
-            self.application.search_tracks(&search)
-        };
         let mut open = true;
         let mut selected_track = None;
         egui::Window::new(format!("Add tracks to {}", playlist.name))
@@ -1434,11 +1406,20 @@ impl AurelisDesktop {
             .show(context, |ui| {
                 ui.label("Choose tracks from the current library.");
                 ui.add_space(spacing::GAP_8);
-                ui.add(
+                let search = ui.add(
                     egui::TextEdit::singleline(&mut self.playlist_add_search)
                         .desired_width(ui.available_width())
                         .hint_text("Search titles and artists"),
                 );
+                if search.changed() {
+                    self.playlist_add_results =
+                        self.application.search_tracks(&self.playlist_add_search);
+                }
+                let tracks = if self.playlist_add_search.trim().is_empty() {
+                    self.application.tracks()
+                } else {
+                    &self.playlist_add_results
+                };
                 if tracks.is_empty() {
                     empty_state(ui, "No matching tracks", "Try another title or artist.");
                 } else {
@@ -1446,42 +1427,52 @@ impl AurelisDesktop {
                         .max_height(440.0)
                         .auto_shrink([false, false])
                         .show(ui, |ui| {
-                            for track in &tracks {
-                                ui.push_id(track.id, |ui| {
-                                    egui::Frame::new()
-                                        .fill(SURFACE)
-                                        .stroke(Stroke::new(layout::BORDER_WIDTH, EDGE))
-                                        .inner_margin(egui::Margin::same(layout::CARD_INSET))
-                                        .show(ui, |ui| {
-                                            ui.horizontal(|ui| {
-                                                ui.vertical(|ui| {
-                                                    ui.label(
-                                                        RichText::new(&track.title)
-                                                            .strong()
-                                                            .color(TEXT),
-                                                    );
-                                                    ui.label(
-                                                        RichText::new(format!(
-                                                            "{} · {}",
-                                                            track.artist, track.album
-                                                        ))
-                                                        .size(typography::CAPTION)
-                                                        .color(MUTED),
+                            visible_rows(
+                                ui,
+                                layout::PICKER_ROW_HEIGHT,
+                                tracks.len(),
+                                |ui, index| {
+                                    let track = &tracks[index];
+                                    ui.push_id(track.id, |ui| {
+                                        egui::Frame::new()
+                                            .fill(SURFACE)
+                                            .stroke(Stroke::new(layout::BORDER_WIDTH, EDGE))
+                                            .inner_margin(egui::Margin::same(layout::CARD_INSET))
+                                            .show(ui, |ui| {
+                                                ui.horizontal(|ui| {
+                                                    ui.vertical(|ui| {
+                                                        ui.set_max_width(
+                                                            (ui.available_width() - 60.0).max(1.0),
+                                                        );
+                                                        ui.style_mut().wrap_mode =
+                                                            Some(egui::TextWrapMode::Truncate);
+                                                        ui.label(
+                                                            RichText::new(&track.title)
+                                                                .strong()
+                                                                .color(TEXT),
+                                                        );
+                                                        ui.label(
+                                                            RichText::new(format!(
+                                                                "{} · {}",
+                                                                track.artist, track.album
+                                                            ))
+                                                            .size(typography::CAPTION)
+                                                            .color(MUTED),
+                                                        );
+                                                    });
+                                                    ui.with_layout(
+                                                        Layout::right_to_left(Align::Center),
+                                                        |ui| {
+                                                            if ui.button("Add").clicked() {
+                                                                selected_track = Some(track.id);
+                                                            }
+                                                        },
                                                     );
                                                 });
-                                                ui.with_layout(
-                                                    Layout::right_to_left(Align::Center),
-                                                    |ui| {
-                                                        if ui.button("Add").clicked() {
-                                                            selected_track = Some(track.id);
-                                                        }
-                                                    },
-                                                );
                                             });
-                                        });
-                                    ui.add_space(spacing::GAP_5);
-                                });
-                            }
+                                    });
+                                },
+                            );
                         });
                 }
             });
@@ -1498,6 +1489,7 @@ impl AurelisDesktop {
         if !open {
             self.playlist_add_target = None;
             self.playlist_add_search.clear();
+            self.playlist_add_results = Vec::new();
         }
     }
 
@@ -1524,7 +1516,7 @@ impl AurelisDesktop {
     }
 
     fn draw_analytics(&mut self, ui: &mut egui::Ui) {
-        let analytics = self.application.listening_analytics().clone();
+        let analytics = self.application.listening_analytics();
         ui.add_space(spacing::GAP_34);
         ui.label(
             RichText::new("YOUR LISTENING")
@@ -1574,12 +1566,6 @@ impl AurelisDesktop {
         });
         ui.add_space(spacing::GAP_22);
 
-        let track_ids: HashMap<_, _> = self
-            .application
-            .tracks()
-            .iter()
-            .map(|track| (track.path.clone(), track.id))
-            .collect();
         let mut selected_track = None;
         ui.columns(2, |columns| {
             section_heading(&mut columns[0], "MOST PLAYED TRACKS");
@@ -1588,15 +1574,16 @@ impl AurelisDesktop {
                 columns[0].label(RichText::new("No track plays recorded.").color(MUTED));
             }
             for track in &analytics.top_tracks {
+                let available = self.application.track_by_path(&track.path);
                 let subtitle = format!("{} · {}", track.artist, track.album);
                 if listening_analytics_row(
                     &mut columns[0],
                     &track.title,
                     &subtitle,
                     &format!("{} plays", track.play_count),
-                    track_ids.contains_key(&track.path),
+                    available.is_some(),
                 ) {
-                    selected_track = track_ids.get(&track.path).copied();
+                    selected_track = available.map(|track| track.id);
                 }
             }
 
@@ -1622,15 +1609,16 @@ impl AurelisDesktop {
         section_heading(ui, "RECENT PLAYBACK");
         ui.add_space(spacing::GAP_8);
         for play in &analytics.recent_plays {
+            let available = self.application.track_by_path(&play.path);
             let subtitle = format!("{} · {}", play.artist, play.album);
             if listening_analytics_row(
                 ui,
                 &play.title,
                 &subtitle,
                 &relative_play_time(play.played_at_unix_seconds),
-                track_ids.contains_key(&play.path),
+                available.is_some(),
             ) {
-                selected_track = track_ids.get(&play.path).copied();
+                selected_track = available.map(|track| track.id);
             }
         }
 
@@ -1640,7 +1628,7 @@ impl AurelisDesktop {
     }
 
     fn draw_listening_dna(&self, ui: &mut egui::Ui) {
-        let dna = self.application.listening_analytics().listening_dna.clone();
+        let dna = &self.application.listening_analytics().listening_dna;
         ui.add_space(spacing::GAP_34);
         ui.label(
             RichText::new("YOUR LISTENING")
@@ -1834,7 +1822,7 @@ impl AurelisDesktop {
         let playback = self.application.playback();
         let action = universe::draw(
             ui,
-            self.application.tracks(),
+            &self.application,
             &playback,
             self.universe_selected_track,
         );
@@ -2398,7 +2386,19 @@ impl eframe::App for AurelisDesktop {
 
         self.draw_playlist_track_picker(&context);
 
-        context.request_repaint_after(Duration::from_millis(motion::FRAME_REFRESH_MS));
+        // Input wakes egui independently. Poll quickly while playback, workers
+        // or artwork transitions are active, and only occasionally while idle.
+        let active = self.application.is_playing()
+            || self.application.is_scanning()
+            || self.application.artwork_loading_track().is_some()
+            || self.application.lyrics_loading_track().is_some()
+            || self.artwork_decode_rx.is_some()
+            || (self.page == Page::NowPlaying && self.artwork_transition_started.is_some());
+        context.request_repaint_after(if active {
+            Duration::from_millis(motion::FRAME_REFRESH_MS)
+        } else {
+            Duration::from_secs(1)
+        });
     }
 }
 
@@ -2471,12 +2471,45 @@ fn relative_play_time(played_at_unix_seconds: u64) -> String {
     }
 }
 
+// A search can have several sections in a single scroll area. Reserve the full
+// section height, but build widgets only for rows intersecting the viewport.
+fn visible_rows(
+    ui: &mut egui::Ui,
+    height: f32,
+    count: usize,
+    mut draw: impl FnMut(&mut egui::Ui, usize),
+) {
+    if count == 0 {
+        return;
+    }
+    let gap = ui.spacing().item_spacing.y + spacing::GAP_5;
+    let stride = height + gap;
+    let (id, rect) =
+        ui.allocate_space(Vec2::new(ui.available_width(), stride * count as f32 - gap));
+    let clip = ui.clip_rect();
+    let start = ((clip.top() - rect.top()) / stride).floor() as usize;
+    let end = ((clip.bottom() - rect.top()) / stride).ceil() as usize;
+    let start = start.min(count);
+    let end = end.min(count).max(start);
+    // Keep widget identities stable as preceding rows scroll out of view.
+    ui.skip_ahead_auto_ids(start);
+    for index in start..end {
+        let top = rect.top() + stride * index as f32;
+        let bounds = egui::Rect::from_x_y_ranges(rect.x_range(), top..=top + height);
+        let mut row = ui.new_child(egui::UiBuilder::new().id_salt((id, index)).max_rect(bounds));
+        row.shrink_clip_rect(bounds);
+        draw(&mut row, index);
+    }
+    ui.skip_ahead_auto_ids(count - end);
+}
+
 fn render_playlist_track_rows(
     ui: &mut egui::Ui,
     playlist_id: PlaylistId,
-    entries: &[PlaylistTrackSummary],
-    current_track: Option<TrackId>,
+    application: &DesktopApplication,
 ) -> Option<PlaylistTrackAction> {
+    let entries = application.playlist_entries(playlist_id)?;
+    let current_track = application.current_track_id();
     if entries.is_empty() {
         empty_state(
             ui,
@@ -2490,11 +2523,10 @@ fn render_playlist_track_rows(
     egui::ScrollArea::vertical()
         .auto_shrink([false, false])
         .show(ui, |ui| {
-            for (index, entry) in entries.iter().enumerate() {
-                let selected = entry
-                    .track
-                    .as_ref()
-                    .is_some_and(|track| current_track == Some(track.id));
+            visible_rows(ui, layout::TRACK_ROW_HEIGHT, entries.len(), |ui, index| {
+                let path = entries[index].path();
+                let track = application.track_by_path(path);
+                let selected = track.is_some_and(|track| current_track == Some(track.id));
                 let fill = if selected { ACCENT_DARK } else { SURFACE };
                 ui.push_id((playlist_id, index), |ui| {
                     egui::Frame::new()
@@ -2515,7 +2547,9 @@ fn render_playlist_track_rows(
                                         .color(MUTED),
                                 );
                                 ui.vertical(|ui| {
-                                    if let Some(track) = &entry.track {
+                                    ui.set_max_width((ui.available_width() - 280.0).max(1.0));
+                                    ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
+                                    if let Some(track) = track {
                                         ui.label(RichText::new(&track.title).strong().color(TEXT));
                                         ui.label(
                                             RichText::new(format!(
@@ -2530,7 +2564,7 @@ fn render_playlist_track_rows(
                                             RichText::new("Missing track").strong().color(TEXT),
                                         );
                                         ui.label(
-                                            RichText::new(entry.path.display().to_string())
+                                            RichText::new(path.display().to_string())
                                                 .size(typography::CAPTION)
                                                 .color(MUTED),
                                         );
@@ -2554,7 +2588,7 @@ fn render_playlist_track_rows(
                                     {
                                         selected_action = Some(PlaylistTrackAction::MoveUp(index));
                                     }
-                                    if let Some(track) = &entry.track {
+                                    if let Some(track) = track {
                                         if ui.button("Queue").clicked() {
                                             selected_action =
                                                 Some(PlaylistTrackAction::Queue(track.id));
@@ -2567,9 +2601,8 @@ fn render_playlist_track_rows(
                                 });
                             });
                         });
-                    ui.add_space(spacing::GAP_5);
                 });
-            }
+            });
         });
     selected_action
 }
@@ -2615,11 +2648,11 @@ fn render_track_list(
     egui::ScrollArea::vertical()
         .auto_shrink([false, false])
         .show(ui, |ui| {
-            for (index, track) in tracks.iter().enumerate() {
-                if let Some(action) = track_row(ui, index, track, current_track) {
+            visible_rows(ui, layout::TRACK_ROW_HEIGHT, tracks.len(), |ui, index| {
+                if let Some(action) = track_row(ui, index, &tracks[index], current_track) {
                     selected_action = Some(action);
                 }
-            }
+            });
         });
     selected_action
 }
@@ -2635,24 +2668,30 @@ fn render_group_list<T: BrowseGroup>(ui: &mut egui::Ui, groups: &[T]) -> Option<
 }
 
 fn render_group_rows<T: BrowseGroup>(ui: &mut egui::Ui, groups: &[T]) -> Option<CollectionTarget> {
-    for group in groups {
-        let title = group.title();
-        let subtitle = group.subtitle();
-        if collection_row(
-            ui,
-            title.as_ref(),
-            subtitle.as_ref(),
-            group.track_ids().len(),
-        ) {
-            return Some(CollectionTarget {
-                title: title.into_owned(),
-                subtitle: subtitle.into_owned(),
-                track_ids: group.track_ids().to_vec(),
-            });
-        }
-        ui.add_space(spacing::GAP_5);
-    }
-    None
+    let mut selected = None;
+    visible_rows(
+        ui,
+        layout::COLLECTION_ROW_HEIGHT,
+        groups.len(),
+        |ui, index| {
+            let group = &groups[index];
+            let title = group.title();
+            let subtitle = group.subtitle();
+            if collection_row(
+                ui,
+                title.as_ref(),
+                subtitle.as_ref(),
+                group.track_ids().len(),
+            ) {
+                selected = Some(CollectionTarget {
+                    title: title.into_owned(),
+                    subtitle: subtitle.into_owned(),
+                    track_ids: group.track_ids().to_vec(),
+                });
+            }
+        },
+    );
+    selected
 }
 
 fn render_search_results(
@@ -2666,11 +2705,18 @@ fn render_search_results(
         .show(ui, |ui| {
             if !results.tracks.is_empty() {
                 section_heading(ui, "TRACKS");
-                for (index, track) in results.tracks.iter().enumerate() {
-                    if let Some(action) = track_row(ui, index, track, current_track) {
-                        selection = Some(SearchSelection::TrackAction(action));
-                    }
-                }
+                visible_rows(
+                    ui,
+                    layout::TRACK_ROW_HEIGHT,
+                    results.tracks.len(),
+                    |ui, index| {
+                        if let Some(action) =
+                            track_row(ui, index, &results.tracks[index], current_track)
+                        {
+                            selection = Some(SearchSelection::TrackAction(action));
+                        }
+                    },
+                );
                 ui.add_space(spacing::GAP_12);
             }
 
@@ -2932,6 +2978,46 @@ fn sample_artwork_pixels(image: &image::RgbaImage) -> Vec<[u8; 4]> {
     }
 
     sample
+}
+
+#[cfg(test)]
+mod row_tests {
+    use eframe::egui;
+
+    #[test]
+    fn scrolling_large_sections_builds_only_visible_rows_with_stable_ids() {
+        let context = egui::Context::default();
+        super::configure_style(&context);
+        let render = |offset: f32| {
+            let mut rows = Vec::new();
+            let mut output = context.run_ui(egui::RawInput::default(), |ui| {
+                rows.clear();
+                egui::ScrollArea::vertical()
+                    .max_height(230.0)
+                    .vertical_scroll_offset(offset)
+                    .show(ui, |ui| {
+                        super::visible_rows(ui, 60.0, 10_000, |ui, index| {
+                            rows.push((index, ui.next_auto_id()));
+                        });
+                        super::visible_rows(ui, 60.0, 20, |ui, index| {
+                            rows.push((10_000 + index, ui.next_auto_id()));
+                        });
+                    });
+            });
+            output.textures_delta.clear();
+            rows
+        };
+
+        let top = render(0.0);
+        assert_eq!(top[0].0, 0);
+        assert!(top.len() <= 5);
+        let down = render(100.0);
+        assert!(down.contains(&top[2]));
+        let boundary = render(750_000.0 - 100.0);
+        assert!(boundary.len() <= 5);
+        assert!(boundary.iter().any(|row| row.0 == 9_999));
+        assert!(boundary.iter().any(|row| row.0 == 10_000));
+    }
 }
 
 #[cfg(test)]
