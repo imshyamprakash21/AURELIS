@@ -25,7 +25,7 @@ pub(crate) struct Discord {
     refresh: bool,
     id: String,
     worker: Option<Worker>,
-    last: Option<(TrackId, u64)>,
+    last: Option<ListeningTrack>,
     status: &'static str,
     error: Option<String>,
 }
@@ -130,7 +130,7 @@ impl Discord {
             .show(context, |ui| {
                 ui.strong(self.status);
                 ui.label("Show the title, artist, album and playback time on your Discord profile. Untagged songs use the filename without its extension.");
-                ui.label("Pausing or stopping clears the activity.");
+                ui.label("Discord shows your last track when you pause or stop, while AURELIS stays open.");
                 ui.separator();
                 let enabled = self.worker.is_some();
                 ui.label("Keep Discord desktop open and allow activity sharing in Discord settings.");
@@ -170,48 +170,70 @@ impl Discord {
         for status in worker.status.try_iter() {
             self.status = status;
         }
-        let current = playback
-            .current_track_id
-            .filter(|_| playback.state == DesktopPlaybackState::Playing);
-        let Some(id) = current else {
-            if self.last.take().is_some() {
-                let _ = worker.tx.send(None);
+        let refresh = std::mem::take(&mut self.refresh);
+        let update = if playback.state == DesktopPlaybackState::Playing {
+            let Some(id) = playback.current_track_id else {
+                return;
+            };
+            let now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default();
+            let start = now.saturating_sub(playback.position).as_secs();
+            // Normal playback keeps the same start time. Allow for timer rounding.
+            if !refresh
+                && self.last.as_ref().is_some_and(|last| {
+                    last.id == id && last.state == playback.state && last.start.abs_diff(start) <= 1
+                })
+            {
+                return;
             }
-            return;
+            let (Some(track), Some(tags)) = (app.track(id), app.current_track_metadata()) else {
+                return;
+            };
+            let update = Update {
+                activity: listening(
+                    &track.title,
+                    tags.artist.as_deref().or(tags.album_artist.as_deref()),
+                    tags.album.as_deref(),
+                    start,
+                    playback.duration,
+                ),
+                album: covers::Album::new(
+                    tags.album_artist.as_deref().or(tags.artist.as_deref()),
+                    tags.album.as_deref(),
+                ),
+            };
+            self.last = Some(ListeningTrack {
+                id,
+                start,
+                state: playback.state,
+                update: update.clone(),
+            });
+            update
+        } else {
+            let Some(last) = self.last.as_mut() else {
+                return;
+            };
+            let state = if playback.state == DesktopPlaybackState::Paused
+                && playback.current_track_id == Some(last.id)
+            {
+                DesktopPlaybackState::Paused
+            } else {
+                DesktopPlaybackState::Stopped
+            };
+            if !refresh && last.state == state {
+                return;
+            }
+            last.state = state;
+            let mut update = last.update.clone();
+            mark_inactive(&mut update.activity, state == DesktopPlaybackState::Paused);
+            update
         };
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default();
-        let start = now.saturating_sub(playback.position).as_secs();
-        // Normal playback keeps the same start time. Allow for timer rounding.
-        if !std::mem::take(&mut self.refresh)
-            && self
-                .last
-                .is_some_and(|(previous, time)| previous == id && time.abs_diff(start) <= 1)
-        {
-            return;
+        let mut update = update;
+        if !self.online_covers {
+            update.album = None;
         }
-        let (Some(track), Some(tags)) = (app.track(id), app.current_track_metadata()) else {
-            return;
-        };
-        let activity = listening(
-            &track.title,
-            tags.artist.as_deref().or(tags.album_artist.as_deref()),
-            tags.album.as_deref(),
-            start,
-            playback.duration,
-        );
-        let album = if self.online_covers {
-            covers::Album::new(
-                tags.album_artist.as_deref().or(tags.artist.as_deref()),
-                tags.album.as_deref(),
-            )
-        } else {
-            None
-        };
-        if worker.tx.send(Some(Update { activity, album })).is_ok() {
-            self.last = Some((id, start));
-        } else {
+        if worker.tx.send(update).is_err() {
             self.status = "Unavailable";
         }
     }
@@ -250,13 +272,37 @@ fn listening(
     activity
 }
 
+fn mark_inactive(activity: &mut Value, paused: bool) {
+    let Some(fields) = activity.as_object_mut() else {
+        return;
+    };
+    fields.remove("timestamps");
+    let label = if paused { "Paused" } else { "Last played" };
+    let title = fields
+        .get("details")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    fields.insert(
+        "details".into(),
+        json!(field(&format!("{label} · {title}"))),
+    );
+}
+
+struct ListeningTrack {
+    id: TrackId,
+    start: u64,
+    state: DesktopPlaybackState,
+    update: Update,
+}
+
+#[derive(Clone)]
 struct Update {
     activity: Value,
     album: Option<covers::Album>,
 }
 
 struct Worker {
-    tx: Sender<Option<Update>>,
+    tx: Sender<Update>,
     status: Receiver<&'static str>,
 }
 
@@ -273,7 +319,7 @@ impl Worker {
     }
 }
 
-fn run(id: &str, rx: Receiver<Option<Update>>, status: Sender<&'static str>) {
+fn run(id: &str, rx: Receiver<Update>, status: Sender<&'static str>) {
     let mut covers = covers::Lookup::default();
     let mut client: Option<ipc::Client> = None;
     let mut desired = None;
@@ -296,7 +342,7 @@ fn run(id: &str, rx: Receiver<Option<Update>>, status: Sender<&'static str>) {
         };
         match message {
             Ok(update) => {
-                desired = rx.try_iter().last().unwrap_or(update);
+                desired = Some(rx.try_iter().last().unwrap_or(update));
                 dirty = true;
             }
             Err(RecvTimeoutError::Timeout) => (),
@@ -308,11 +354,6 @@ fn run(id: &str, rx: Receiver<Option<Update>>, status: Sender<&'static str>) {
             }
         }
         let Some(Update { activity, album }) = &mut desired else {
-            if let Some(mut connection) = client.take() {
-                connection.clear();
-            }
-            report(READY);
-            retry = Instant::now();
             continue;
         };
         if client.is_none() {
@@ -370,6 +411,19 @@ fn run(id: &str, rx: Receiver<Option<Update>>, status: Sender<&'static str>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inactive_activity_keeps_track_and_artwork_without_a_running_timer() {
+        for (paused, label) in [(true, "Paused"), (false, "Last played")] {
+            let mut song = listening("Blue Train", Some("John Coltrane"), None, 100, None);
+            song["assets"] = json!({"large_image": "cover"});
+            mark_inactive(&mut song, paused);
+            assert_eq!(song["details"], format!("{label} · Blue Train"));
+            assert_eq!(song["state"], "John Coltrane");
+            assert_eq!(song["assets"]["large_image"], "cover");
+            assert!(song.get("timestamps").is_none());
+        }
+    }
 
     #[test]
     fn only_accepts_numeric_application_ids() {

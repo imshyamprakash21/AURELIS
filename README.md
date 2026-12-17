@@ -54,7 +54,7 @@ The desktop player can show **Listening to AURELIS** through [Discord Rich Prese
 1. In AURELIS, click **Discord · Off** in the sidebar and choose **Enable sharing**. The official AURELIS Application ID is filled in for you.
 2. Play a song with Discord desktop open. Check Discord's activity privacy settings if friends can't see the activity. The sidebar shows **Sharing** when Discord acknowledges the update.
 
-While playing, AURELIS sends the title (or file stem if the title is missing), tagged artist and album, and timestamps to Discord. It excludes folder paths, cover files, lyrics and listening history. Pause, stop, or turn off sharing to clear the activity. If Discord closes, AURELIS retries while music is playing.
+While playing, AURELIS sends the title (or file stem if the title is missing), tagged artist and album, and timestamps to Discord. It excludes folder paths, cover files, lyrics and listening history. Pausing or stopping keeps the track visible with a **Paused** or **Last played** label and no running timer. Turn off sharing or close AURELIS to clear the live activity. If Discord closes, AURELIS retries while it has a track to share.
 
 For artwork, click **Discord · Sharing** and turn on **Online album covers**. This optional setting sends the tagged album artist (or artist) and album title to Apple's iTunes catalog. AURELIS shares a matching public image URL with Discord and never uploads your local artwork. Missing tags, offline playback or an unmatched album can leave Discord showing its default image.
 
