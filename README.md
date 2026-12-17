@@ -1,4 +1,6 @@
-# AURELIS
+# AURELIS Music Player
+
+**In development**
 
 AURELIS is a local-first Rust music player and library toolkit. AURELIS includes a native desktop player and a terminal diagnostic interface. Both use the same Rust audio engine, library scanner, artwork cache, and application playback controller.
 
