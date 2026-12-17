@@ -8,7 +8,7 @@ use std::{
 use serde_json::Value;
 use url::Url;
 
-#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+#[derive(Clone, Debug, Eq, Hash, PartialEq, serde::Serialize, serde::Deserialize)]
 pub(super) struct Album {
     artist: String,
     pub(super) title: String,
@@ -62,15 +62,19 @@ impl Album {
             {
                 return None;
             }
-            let url = Url::parse(item["artworkUrl100"].as_str()?).ok()?;
-            (url.scheme() == "https"
-                && url.host_str()?.ends_with(".mzstatic.com")
-                && url.username().is_empty()
-                && url.password().is_none()
-                && url.port().is_none())
-            .then(|| url.as_str().replace("100x100bb.jpg", "600x600bb.jpg"))
+            artwork_url(item["artworkUrl100"].as_str()?)
         })
     }
+}
+
+pub(super) fn artwork_url(value: &str) -> Option<String> {
+    let url = Url::parse(value).ok()?;
+    (url.scheme() == "https"
+        && url.host_str()?.ends_with(".mzstatic.com")
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.port().is_none())
+    .then(|| url.as_str().replace("100x100bb.jpg", "600x600bb.jpg"))
 }
 
 fn words(input: &str) -> String {
@@ -105,10 +109,10 @@ impl Lookup {
                 }
             }
         }
-        if let Some((when, url)) = self.cache.get(key) {
-            if url.is_some() || when.elapsed() < Duration::from_secs(120) {
-                return url.as_deref();
-            }
+        if let Some((when, url)) = self.cache.get(key)
+            && (url.is_some() || when.elapsed() < Duration::from_secs(120))
+        {
+            return url.as_deref();
         }
         if self.pending.is_none() && self.next.is_none_or(|t| Instant::now() >= t) {
             self.next = Some(Instant::now() + Duration::from_secs(4));

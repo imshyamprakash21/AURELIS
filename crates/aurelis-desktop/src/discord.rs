@@ -1,5 +1,7 @@
 mod covers;
 mod ipc;
+mod recent;
+use recent::Recent;
 
 use std::{
     fs, io,
@@ -22,7 +24,6 @@ const OFF: &str = "Off";
 pub(crate) struct Discord {
     open: bool,
     online_covers: bool,
-    refresh: bool,
     id: String,
     worker: Option<Worker>,
     last: Option<ListeningTrack>,
@@ -66,7 +67,6 @@ impl Discord {
         let mut discord = Self {
             open: false,
             online_covers: config["online_covers"] == true,
-            refresh: false,
             id,
             worker: None,
             last: None,
@@ -80,7 +80,7 @@ impl Discord {
     }
 
     fn enable(&mut self) {
-        match Worker::start(self.id.clone()) {
+        match Worker::start(self.id.clone(), self.online_covers) {
             Ok(worker) => {
                 self.worker = Some(worker);
                 self.status = READY;
@@ -100,7 +100,14 @@ impl Discord {
         let data = json!({"application_id": self.id, "enabled": enabled, "online_covers": self.online_covers});
         let result = config_file().and_then(|path| {
             fs::create_dir_all(path.parent().unwrap())?;
-            fs::write(path, data.to_string())
+            fs::write(&path, data.to_string())?;
+            if !enabled {
+                match fs::remove_file(path.with_file_name("discord-last.json")) {
+                    Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+                    _ => (),
+                }
+            }
+            Ok(())
         });
         if let Err(error) = result {
             self.error = Some(format!(
@@ -130,13 +137,15 @@ impl Discord {
             .show(context, |ui| {
                 ui.strong(self.status);
                 ui.label("Show the title, artist, album and playback time on your Discord profile. Untagged songs use the filename without its extension.");
-                ui.label("Discord shows your last track when you pause or stop, while AURELIS stays open.");
+                ui.label("AURELIS remembers the last shared song and shows how long ago you played it, even after reopening. Turn off sharing to forget it.");
                 ui.separator();
                 let enabled = self.worker.is_some();
                 ui.label("Keep Discord desktop open and allow activity sharing in Discord settings.");
                 if enabled {
                     if ui.checkbox(&mut self.online_covers, "Online album covers").changed() {
-                        self.refresh = true;
+                        if let Some(worker) = &self.worker {
+                            let _ = worker.tx.send(Event::Covers(self.online_covers));
+                        }
                         self.save(true);
                     }
                     ui.label("Search Apple's iTunes catalog using artist and album tags. Only the public cover URL goes to Discord for artwork.");
@@ -170,7 +179,6 @@ impl Discord {
         for status in worker.status.try_iter() {
             self.status = status;
         }
-        let refresh = std::mem::take(&mut self.refresh);
         let update = if playback.state == DesktopPlaybackState::Playing {
             let Some(id) = playback.current_track_id else {
                 return;
@@ -180,36 +188,39 @@ impl Discord {
                 .unwrap_or_default();
             let start = now.saturating_sub(playback.position).as_secs();
             // Normal playback keeps the same start time. Allow for timer rounding.
-            if !refresh
-                && self.last.as_ref().is_some_and(|last| {
-                    last.id == id && last.state == playback.state && last.start.abs_diff(start) <= 1
-                })
-            {
+            if self.last.as_ref().is_some_and(|last| {
+                last.id == id && last.state == playback.state && last.start.abs_diff(start) <= 1
+            }) {
                 return;
             }
             let (Some(track), Some(tags)) = (app.track(id), app.current_track_metadata()) else {
                 return;
             };
-            let update = Update {
-                activity: listening(
-                    &track.title,
-                    tags.artist.as_deref().or(tags.album_artist.as_deref()),
-                    tags.album.as_deref(),
-                    start,
-                    playback.duration,
-                ),
+            let artist = tags.artist.as_deref().or(tags.album_artist.as_deref());
+            let song = Recent {
+                application_id: self.id.clone(),
+                title: field(&track.title),
+                artist: artist.map(field),
                 album: covers::Album::new(
                     tags.album_artist.as_deref().or(tags.artist.as_deref()),
                     tags.album.as_deref(),
                 ),
+                cover_url: None,
+                played_at: now.as_secs(),
             };
+            let activity = listening(
+                &track.title,
+                artist,
+                tags.album.as_deref(),
+                start,
+                playback.duration,
+            );
             self.last = Some(ListeningTrack {
                 id,
                 start,
                 state: playback.state,
-                update: update.clone(),
             });
-            update
+            Event::Playing { song, activity }
         } else {
             let Some(last) = self.last.as_mut() else {
                 return;
@@ -221,18 +232,14 @@ impl Discord {
             } else {
                 DesktopPlaybackState::Stopped
             };
-            if !refresh && last.state == state {
+            if last.state == state {
                 return;
             }
             last.state = state;
-            let mut update = last.update.clone();
-            mark_inactive(&mut update.activity, state == DesktopPlaybackState::Paused);
-            update
+            Event::Inactive {
+                paused: state == DesktopPlaybackState::Paused,
+            }
         };
-        let mut update = update;
-        if !self.online_covers {
-            update.album = None;
-        }
         if worker.tx.send(update).is_err() {
             self.status = "Unavailable";
         }
@@ -272,58 +279,73 @@ fn listening(
     activity
 }
 
-fn mark_inactive(activity: &mut Value, paused: bool) {
-    let Some(fields) = activity.as_object_mut() else {
-        return;
-    };
-    fields.remove("timestamps");
-    let label = if paused { "Paused" } else { "Last played" };
-    let title = fields
-        .get("details")
-        .and_then(Value::as_str)
-        .unwrap_or_default();
-    fields.insert(
-        "details".into(),
-        json!(field(&format!("{label} · {title}"))),
-    );
-}
-
 struct ListeningTrack {
     id: TrackId,
     start: u64,
     state: DesktopPlaybackState,
-    update: Update,
 }
 
-#[derive(Clone)]
-struct Update {
-    activity: Value,
-    album: Option<covers::Album>,
+enum Event {
+    Playing { song: Recent, activity: Value },
+    Inactive { paused: bool },
+    Covers(bool),
+    Exit,
 }
 
 struct Worker {
-    tx: Sender<Update>,
+    tx: Sender<Event>,
     status: Receiver<&'static str>,
+    thread: Option<thread::JoinHandle<()>>,
 }
 
 impl Worker {
-    fn start(id: String) -> io::Result<Self> {
+    fn start(id: String, online_covers: bool) -> io::Result<Self> {
+        let path = config_file()?.with_file_name("discord-last.json");
         let (tx, rx) = mpsc::channel();
         let (status_tx, status) = mpsc::channel();
-        thread::Builder::new()
+        let thread = thread::Builder::new()
             .name("aurelis-discord".into())
             .spawn(move || {
-                run(&id, rx, status_tx);
+                run(&id, rx, status_tx, path, online_covers);
             })?;
-        Ok(Self { tx, status })
+        Ok(Self {
+            tx,
+            status,
+            thread: Some(thread),
+        })
     }
 }
 
-fn run(id: &str, rx: Receiver<Update>, status: Sender<&'static str>) {
+impl Drop for Worker {
+    fn drop(&mut self) {
+        let _ = self.tx.send(Event::Exit);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+fn run(
+    id: &str,
+    rx: Receiver<Event>,
+    status: Sender<&'static str>,
+    path: PathBuf,
+    mut online_covers: bool,
+) {
     let mut covers = covers::Lookup::default();
     let mut client: Option<ipc::Client> = None;
-    let mut desired = None;
+    let mut recent = Recent::load(&path, id);
+    let mut playing = false;
+    let mut paused = false;
+    let mut refresh_at = 0;
+    let mut activity = Value::Null;
     let mut dirty = false;
+    let mut rejected_cover = false;
+    let save = |song: &Recent| {
+        if let Err(error) = song.save(&path) {
+            eprintln!("Could not save the last shared song: {error}");
+        }
+    };
     let mut retry = Instant::now();
     let mut next_update = Instant::now();
     let mut last_status = READY;
@@ -335,27 +357,65 @@ fn run(id: &str, rx: Receiver<Update>, status: Sender<&'static str>) {
     };
 
     loop {
-        let message = if desired.is_some() {
+        let message = if recent.is_some() {
             rx.recv_timeout(Duration::from_millis(250))
         } else {
             rx.recv().map_err(|_| RecvTimeoutError::Disconnected)
         };
         match message {
-            Ok(update) => {
-                desired = Some(rx.try_iter().last().unwrap_or(update));
+            Ok(Event::Playing {
+                mut song,
+                activity: current,
+            }) => {
+                if let Some(previous) = &recent
+                    && previous.album == song.album
+                {
+                    song.cover_url = previous.cover_url.clone();
+                }
+                save(&song);
+                recent = Some(song);
+                activity = current;
+                playing = true;
+                rejected_cover = false;
+                dirty = true;
+            }
+            Ok(Event::Inactive { paused: is_paused }) => {
+                if playing && let Some(song) = &mut recent {
+                    song.played_at = recent::now();
+                    save(song);
+                }
+                playing = false;
+                paused = is_paused;
+                refresh_at = 0;
+            }
+            Ok(Event::Covers(enabled)) => {
+                online_covers = enabled;
+                rejected_cover = false;
+                if let Some(fields) = activity.as_object_mut() {
+                    fields.remove("assets");
+                }
                 dirty = true;
             }
             Err(RecvTimeoutError::Timeout) => (),
-            Err(RecvTimeoutError::Disconnected) => {
+            Ok(Event::Exit) | Err(RecvTimeoutError::Disconnected) => {
+                if playing && let Some(song) = &mut recent {
+                    song.played_at = recent::now();
+                    save(song);
+                }
                 if let Some(mut connection) = client.take() {
                     connection.clear();
                 }
                 return;
             }
         }
-        let Some(Update { activity, album }) = &mut desired else {
+        let Some(song) = &mut recent else {
             continue;
         };
+        let now = recent::now();
+        if !playing && now >= refresh_at {
+            (activity, refresh_at) = song.inactive(paused, now);
+            dirty = true;
+        }
         if client.is_none() {
             if Instant::now() < retry {
                 continue;
@@ -373,18 +433,24 @@ fn run(id: &str, rx: Receiver<Update>, status: Sender<&'static str>) {
                 }
             }
         }
-        if let Some(key) = album.as_ref() {
-            if let Some(url) = covers.get(key) {
-                activity["assets"] = json!({"large_image": url, "large_text": key.title});
-                *album = None;
-                dirty = true;
+        if online_covers
+            && !rejected_cover
+            && activity.get("assets").is_none()
+            && let Some(key) = song.album.as_ref()
+        {
+            if song.cover_url.is_none()
+                && let Some(url) = covers.get(key)
+            {
+                song.cover_url = Some(url.to_owned());
+                save(song);
             }
+            dirty |= song.attach_cover(&mut activity);
         }
         let connection = client.as_mut().unwrap();
         let result = connection.poll().and_then(|()| {
             if connection.idle() {
                 if dirty && Instant::now() >= next_update {
-                    connection.set(activity)?;
+                    connection.set(&activity)?;
                     next_update = Instant::now() + Duration::from_secs(2);
                     dirty = false;
                 } else if !dirty {
@@ -397,6 +463,7 @@ fn run(id: &str, rx: Receiver<Update>, status: Sender<&'static str>) {
             client = None;
             if error.kind() == io::ErrorKind::InvalidData && activity.get("assets").is_some() {
                 activity.as_object_mut().unwrap().remove("assets");
+                rejected_cover = true;
                 continue;
             }
             report(match error.kind() {
@@ -411,19 +478,6 @@ fn run(id: &str, rx: Receiver<Update>, status: Sender<&'static str>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn inactive_activity_keeps_track_and_artwork_without_a_running_timer() {
-        for (paused, label) in [(true, "Paused"), (false, "Last played")] {
-            let mut song = listening("Blue Train", Some("John Coltrane"), None, 100, None);
-            song["assets"] = json!({"large_image": "cover"});
-            mark_inactive(&mut song, paused);
-            assert_eq!(song["details"], format!("{label} · Blue Train"));
-            assert_eq!(song["state"], "John Coltrane");
-            assert_eq!(song["assets"]["large_image"], "cover");
-            assert!(song.get("timestamps").is_none());
-        }
-    }
 
     #[test]
     fn only_accepts_numeric_application_ids() {
