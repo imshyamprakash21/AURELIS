@@ -770,6 +770,13 @@ impl DesktopApplication {
         self.player.current_track_id()
     }
 
+    /// Original tags for sharing, without artist or album folder fallbacks.
+    pub fn current_track_metadata(&self) -> Option<&aurelis_core::audio::AudioMetadata> {
+        self.player
+            .current_track(&self.library)
+            .map(Track::metadata)
+    }
+
     pub fn is_playing(&self) -> bool {
         self.player.playback_state() == PlaybackStatus::Playing
     }

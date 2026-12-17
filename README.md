@@ -47,6 +47,19 @@ During playback, left/right arrows seek by five seconds; `p` pauses, `r` resumes
 
 The desktop Now Playing view exposes queue controls to play, reorder, remove, and clear upcoming tracks. Library and search rows can add tracks to the queue; clearing upcoming tracks leaves current playback running.
 
+## Discord activity
+
+The desktop player can show **Listening to AURELIS** through [Discord Rich Presence](https://docs.discord.com/developers/discord-social-sdk/development-guides/setting-rich-presence). Sharing starts off. It uses the running Discord desktop client and needs no bot token, client secret, subscription or hosted service.
+
+1. In AURELIS, click **Discord · Off** in the sidebar and choose **Enable sharing**. The official AURELIS Application ID is filled in for you.
+2. Play a song with Discord desktop open. Check Discord's activity privacy settings if friends can't see the activity. The sidebar shows **Sharing** when Discord acknowledges the update.
+
+While playing, AURELIS sends the title (or file stem if the title is missing), tagged artist and album, and timestamps to Discord. It excludes folder paths, cover files, lyrics and listening history. Pause, stop, or turn off sharing to clear the activity. If Discord closes, AURELIS retries while music is playing.
+
+For artwork, click **Discord · Sharing** and turn on **Online album covers**. This optional setting sends the tagged album artist (or artist) and album title to Apple's iTunes catalog. AURELIS shares a matching public image URL with Discord and never uploads your local artwork. Missing tags, offline playback or an unmatched album can leave Discord showing its default image.
+
+The preference and public ID are stored in `%APPDATA%\Aurelis\discord.json` on Windows or `$XDG_CONFIG_HOME/Aurelis/discord.json` (default `~/.config/Aurelis/discord.json`) on Unix. To use a custom Discord application, enter its public Application ID in the sidebar settings or set `AURELIS_DISCORD_APP_ID` when building a custom desktop binary.
+
 ## Library data
 
 The library index is stored under `.aurelis_cache/library-index.json` inside each scanned music folder. It is rebuilt when missing or invalid and is ignored by Git. AURELIS does not require network access or a database for local playback and scanning.

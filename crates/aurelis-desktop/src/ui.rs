@@ -228,6 +228,7 @@ fn mix_rgb(base: [u8; 3], tint: [u8; 3], amount: f32) -> [u8; 3] {
 
 pub(crate) struct AurelisDesktop {
     application: DesktopApplication,
+    discord: crate::discord::Discord,
     page: Page,
     library_path: String,
     library_section: LibrarySection,
@@ -267,6 +268,7 @@ impl AurelisDesktop {
         configure_style(&creation_context.egui_ctx);
         Self {
             application: DesktopApplication::new(),
+            discord: crate::discord::Discord::new(),
             page: Page::Library,
             library_path: String::new(),
             library_section: LibrarySection::Home,
@@ -698,6 +700,7 @@ impl AurelisDesktop {
         }
 
         ui.with_layout(Layout::bottom_up(Align::LEFT), |ui| {
+            self.discord.sidebar(ui);
             ui.label(
                 RichText::new(format!("{} TRACKS", self.application.tracks().len()))
                     .size(typography::OVERLINE)
@@ -713,6 +716,7 @@ impl AurelisDesktop {
     }
     fn draw_transport(&mut self, ui: &mut egui::Ui) {
         let playback = self.application.playback();
+        self.discord.sync(&self.application, &playback);
         let current_track = playback
             .current_track_id
             .and_then(|id| self.application.track(id));
@@ -2385,6 +2389,7 @@ impl eframe::App for AurelisDesktop {
             });
 
         self.draw_playlist_track_picker(&context);
+        self.discord.settings(&context);
 
         // Input wakes egui independently. Poll quickly while playback, workers
         // or artwork transitions are active, and only occasionally while idle.
