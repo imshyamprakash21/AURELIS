@@ -229,6 +229,9 @@ fn mix_rgb(base: [u8; 3], tint: [u8; 3], amount: f32) -> [u8; 3] {
 pub(crate) struct AurelisDesktop {
     application: DesktopApplication,
     discord: crate::discord::Discord,
+    #[cfg(windows)]
+    media: Option<crate::media::MediaSession>,
+    swipe: SeekGesture,
     page: Page,
     library_path: String,
     library_section: LibrarySection,
@@ -269,6 +272,9 @@ impl AurelisDesktop {
         Self {
             application: DesktopApplication::new(),
             discord: crate::discord::Discord::new(),
+            #[cfg(windows)]
+            media: crate::media::MediaSession::new(creation_context),
+            swipe: SeekGesture::default(),
             page: Page::Library,
             library_path: String::new(),
             library_section: LibrarySection::Home,
@@ -616,34 +622,67 @@ impl AurelisDesktop {
         }
     }
 
-    fn handle_keyboard(&mut self, context: &egui::Context) {
-        if context.egui_wants_keyboard_input() {
-            return;
+    #[cfg(windows)]
+    fn handle_media(&mut self) {
+        use crate::media::Command;
+        while let Some(command) = self.media.as_ref().and_then(|m| m.commands.try_recv().ok()) {
+            match command {
+                Command::Play if !self.application.is_playing() => {
+                    self.perform_transport(TransportAction::Toggle)
+                }
+                Command::Pause if self.application.is_playing() => {
+                    self.perform_transport(TransportAction::Toggle)
+                }
+                Command::Play | Command::Pause => (),
+                Command::Stop => self.perform_transport(TransportAction::Stop),
+                Command::Next => self.perform_transport(TransportAction::Next),
+                Command::Previous => self.perform_transport(TransportAction::Previous),
+                Command::Skip(seconds) => self.seek_by(seconds),
+                Command::Seek(position) => self.seek(position),
+            }
         }
+    }
 
-        let (toggle, seek_back, seek_forward) = context.input(|input| {
-            (
-                input.key_pressed(egui::Key::Space),
-                input.key_pressed(egui::Key::ArrowLeft),
-                input.key_pressed(egui::Key::ArrowRight),
-            )
-        });
-
-        if toggle && let Err(error) = self.application.toggle_playback() {
+    fn seek(&mut self, position: Duration) {
+        if let Err(error) = self.application.seek_to(position) {
             self.show_message(error, MessageTone::Error);
         }
-        if seek_back || seek_forward {
-            let playback = self.application.playback();
-            if playback.current_track_id.is_some() {
-                let target = if seek_back {
-                    playback.position.saturating_sub(Duration::from_secs(5))
-                } else {
-                    playback.position.saturating_add(Duration::from_secs(5))
-                };
-                if let Err(error) = self.application.seek_to(target) {
-                    self.show_message(error, MessageTone::Error);
-                }
+    }
+
+    fn seek_by(&mut self, seconds: i64) {
+        let playback = self.application.playback();
+        if matches!(
+            playback.state,
+            DesktopPlaybackState::Playing | DesktopPlaybackState::Paused
+        ) {
+            let delta = Duration::from_secs(seconds.unsigned_abs());
+            let target = if seconds < 0 {
+                playback.position.saturating_sub(delta)
+            } else {
+                playback.position.saturating_add(delta)
+            };
+            self.seek(target);
+        }
+    }
+
+    fn handle_shortcuts(&mut self, context: &egui::Context) {
+        if context.egui_wants_keyboard_input() || context.current_pass_index() != 0 {
+            return;
+        }
+        let (toggle, seconds) = context.input(|input| {
+            if !input.focused {
+                return (false, 0);
             }
+            let arrows = i64::from(input.key_pressed(egui::Key::ArrowRight))
+                - i64::from(input.key_pressed(egui::Key::ArrowLeft));
+            let swipe = self.swipe.consume(&input.events, input.time);
+            (input.key_pressed(egui::Key::Space), arrows * 5 + swipe)
+        });
+        if toggle {
+            self.perform_transport(TransportAction::Toggle);
+        }
+        if seconds != 0 {
+            self.seek_by(seconds);
         }
     }
 
@@ -714,9 +753,19 @@ impl AurelisDesktop {
             );
         });
     }
+    fn sync_media(&mut self, playback: &PlaybackView) {
+        self.discord.sync(&self.application, playback);
+        #[cfg(windows)]
+        if let Some(media) = &mut self.media
+            && let Err(error) = media.sync(&self.application, playback)
+        {
+            eprintln!("Could not update Windows media controls: {error}");
+        }
+    }
+
     fn draw_transport(&mut self, ui: &mut egui::Ui) {
         let playback = self.application.playback();
-        self.discord.sync(&self.application, &playback);
+        self.sync_media(&playback);
         let current_track = playback
             .current_track_id
             .and_then(|id| self.application.track(id));
@@ -2326,10 +2375,25 @@ impl AurelisDesktop {
 }
 
 impl eframe::App for AurelisDesktop {
+    // eframe runs logic even when the window is minimized and skips painting.
+    fn logic(&mut self, context: &egui::Context, _frame: &mut eframe::Frame) {
+        self.poll_application(context);
+        #[cfg(windows)]
+        self.handle_media();
+        if context.input(|input| {
+            let viewport = input.viewport();
+            viewport.minimized == Some(true) || viewport.occluded == Some(true)
+        }) {
+            self.sync_media(&self.application.playback());
+            if self.application.is_playing() || self.application.is_scanning() {
+                context.request_repaint_after(Duration::from_millis(250));
+            }
+        }
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let context = ui.ctx().clone();
-        self.poll_application(&context);
-        self.handle_keyboard(&context);
+        self.handle_shortcuts(&context);
 
         egui::Panel::left("navigation")
             .exact_size(layout::NAVIGATION_PANEL_WIDTH)
@@ -2751,6 +2815,46 @@ fn render_search_results(
         });
     selection
 }
+#[derive(Default)]
+struct SeekGesture {
+    lines: f32,
+    last_time: f64,
+}
+
+impl SeekGesture {
+    fn consume(&mut self, events: &[egui::Event], time: f64) -> i64 {
+        let mut motion = Vec2::ZERO;
+        for event in events {
+            if let egui::Event::MouseWheel {
+                unit,
+                delta,
+                modifiers,
+                ..
+            } = event
+                && modifiers.is_none()
+            {
+                motion += *delta
+                    * match unit {
+                        egui::MouseWheelUnit::Point => 1.0 / 40.0,
+                        egui::MouseWheelUnit::Line => 1.0,
+                        egui::MouseWheelUnit::Page => 3.0,
+                    };
+            }
+        }
+        if motion.x.abs() <= motion.y.abs() * 2.0 {
+            return 0;
+        }
+        if time - self.last_time > 0.25 || self.lines * motion.x < 0.0 {
+            self.lines = 0.0;
+        }
+        self.last_time = time;
+        self.lines += motion.x;
+        let steps = self.lines.trunc();
+        self.lines -= steps;
+        (steps.clamp(-6.0, 6.0) as i64) * 5
+    }
+}
+
 #[derive(Clone, Copy)]
 enum TransportAction {
     Previous,
@@ -2983,6 +3087,31 @@ fn sample_artwork_pixels(image: &image::RgbaImage) -> Vec<[u8; 4]> {
     }
 
     sample
+}
+
+#[cfg(test)]
+mod gesture_tests {
+    use super::*;
+
+    fn wheel(x: f32, y: f32) -> egui::Event {
+        egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: egui::vec2(x, y),
+            phase: egui::TouchPhase::Move,
+            modifiers: egui::Modifiers::NONE,
+        }
+    }
+
+    #[test]
+    fn horizontal_motion_accumulates_and_resets_between_swipes() {
+        let mut gesture = SeekGesture::default();
+        assert_eq!(gesture.consume(&[wheel(25.0, 0.0)], 0.0), 0);
+        assert_eq!(gesture.consume(&[wheel(20.0, 0.0)], 0.1), 5);
+        assert_eq!(gesture.consume(&[wheel(-40.0, 0.0)], 0.2), -5);
+        assert_eq!(gesture.consume(&[wheel(30.0, 0.0)], 0.3), 0);
+        assert_eq!(gesture.consume(&[wheel(25.0, 0.0)], 1.0), 0);
+        assert_eq!(gesture.consume(&[wheel(80.0, 150.0)], 1.1), 0);
+    }
 }
 
 #[cfg(test)]

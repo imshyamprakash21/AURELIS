@@ -538,10 +538,12 @@ dependencies = [
  "aurelis-app",
  "eframe",
  "image",
+ "raw-window-handle",
  "rfd",
  "serde_json",
  "ureq",
  "url",
+ "windows",
  "windows-sys 0.61.2",
 ]
 

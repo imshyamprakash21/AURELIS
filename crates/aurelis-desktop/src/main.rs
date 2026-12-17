@@ -1,5 +1,7 @@
 mod components;
 mod discord;
+#[cfg(windows)]
+mod media;
 mod theme;
 mod ui;
 mod universe;

@@ -49,6 +49,12 @@ During playback, left/right arrows seek by five seconds; `p` pauses, `r` resumes
 
 The desktop Now Playing view exposes queue controls to play, reorder, remove, and clear upcoming tracks. Library and search rows can add tracks to the queue; clearing upcoming tracks leaves current playback running.
 
+## Desktop playback controls
+
+With the player focused, press Space to play or pause. Use the left and right arrows or scroll horizontally to seek in five-second steps. Text fields keep their usual editing shortcuts.
+
+On Windows, play a track to activate the media session. Windows can then route play, pause, stop, previous, next, fast-forward, rewind and position changes to AURELIS, including when minimized. A touchpad tap assigned to **Play/pause** in Windows uses the same controls as media keys and headset buttons. Manufacturer-specific gestures depend on which events the driver sends.
+
 ## Discord activity
 
 The desktop player can show **Listening to AURELIS** through [Discord Rich Presence](https://docs.discord.com/developers/discord-social-sdk/development-guides/setting-rich-presence). Sharing starts off. It uses the running Discord desktop client and needs no bot token, client secret, subscription or hosted service.

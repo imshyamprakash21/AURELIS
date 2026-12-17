@@ -15,4 +15,9 @@ ureq = { version = "3", default-features = false, features = ["rustls"] }
 url = "2"
 
 [target.'cfg(windows)'.dependencies]
+raw-window-handle = "0.6"
+windows = { version = "0.62", features = ["Foundation", "Media", "Win32_System_WinRT"] }
 windows-sys = { version = "0.61", features = ["Win32_System_Pipes"] }
+
+[target.'cfg(windows)'.dev-dependencies]
+windows = { version = "0.62", features = ["Media_Control", "Win32_UI_WindowsAndMessaging"] }
