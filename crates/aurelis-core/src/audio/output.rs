@@ -3,7 +3,7 @@ use std::sync::{
     Arc,
     atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering},
 };
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 
@@ -354,6 +354,8 @@ impl AudioOutput {
 /// Spinning instead (`yield_now` in a loop) keeps a whole CPU core busy for
 /// the entire track, because the producer is always faster than real time.
 const PUSH_RETRY_DELAY: Duration = Duration::from_millis(2);
+// Some drivers stop delivering callbacks without reporting a stream error.
+pub(super) const OUTPUT_STALL_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Whether a CPAL stream error means the stream is dead and must be rebuilt.
 ///
@@ -374,9 +376,13 @@ fn push_samples_checked(
     needs_rebuild: &AtomicBool,
     samples: &[f32],
 ) -> Result<(), &'static str> {
-    push_samples_with_wait(buffer, needs_rebuild, samples, &mut || {
-        std::thread::sleep(PUSH_RETRY_DELAY)
-    })
+    push_samples_with_wait(
+        buffer,
+        needs_rebuild,
+        samples,
+        OUTPUT_STALL_TIMEOUT,
+        &mut || std::thread::sleep(PUSH_RETRY_DELAY),
+    )
 }
 
 /// Push until everything is accepted. `wait` runs after every attempt that
@@ -385,9 +391,11 @@ fn push_samples_with_wait(
     buffer: &AudioRingBuffer,
     needs_rebuild: &AtomicBool,
     samples: &[f32],
+    timeout: Duration,
     wait: &mut dyn FnMut(),
 ) -> Result<(), &'static str> {
     let mut written = 0;
+    let mut stalled_since = None;
 
     while written < samples.len() {
         if needs_rebuild.load(Ordering::Relaxed) {
@@ -396,10 +404,14 @@ fn push_samples_with_wait(
 
         let pushed = buffer.push(&samples[written..]);
         if pushed == 0 {
+            if stalled_since.get_or_insert_with(Instant::now).elapsed() >= timeout {
+                return Err("Audio output stopped consuming samples");
+            }
             wait();
             continue;
         }
 
+        stalled_since = None;
         written += pushed;
     }
 
@@ -735,17 +747,37 @@ mod tests {
         let mut waits = 0usize;
 
         // The consumer frees space only after the producer has waited 3 times.
-        let result = push_samples_with_wait(&buffer, &needs_rebuild, &[4.0], &mut || {
-            waits += 1;
+        let result = push_samples_with_wait(
+            &buffer,
+            &needs_rebuild,
+            &[4.0],
+            OUTPUT_STALL_TIMEOUT,
+            &mut || {
+                waits += 1;
 
-            if waits == 3 {
-                let mut sink = [0.0; 3];
-                buffer.pop(&mut sink);
-            }
-        });
+                if waits == 3 {
+                    let mut sink = [0.0; 3];
+                    buffer.pop(&mut sink);
+                }
+            },
+        );
 
         assert_eq!(result, Ok(()));
         assert_eq!(waits, 3);
+    }
+
+    #[test]
+    fn stalled_device_releases_the_producer() {
+        let buffer = AudioRingBuffer::new(2);
+        buffer.push(&[1.0]);
+        let result = push_samples_with_wait(
+            &buffer,
+            &AtomicBool::new(false),
+            &[2.0],
+            Duration::ZERO,
+            &mut || panic!("should stop when the deadline expires"),
+        );
+        assert!(result.is_err());
     }
 
     #[test]

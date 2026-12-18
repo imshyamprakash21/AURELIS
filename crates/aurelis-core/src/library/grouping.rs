@@ -186,30 +186,6 @@ mod tests {
 
     use super::{Album, Artist};
 
-    fn add_track(
-        library: &mut MusicLibrary,
-        path: &str,
-        title: Option<&str>,
-        artist: Option<&str>,
-        album: Option<&str>,
-        album_artist: Option<&str>,
-        disc: Option<u32>,
-        track_number: Option<u32>,
-    ) -> crate::library::TrackId {
-        library.add_track(
-            path,
-            AudioMetadata {
-                title: title.map(str::to_owned),
-                artist: artist.map(str::to_owned),
-                album: album.map(str::to_owned),
-                album_artist: album_artist.map(str::to_owned),
-                disc,
-                track: track_number,
-                ..AudioMetadata::default()
-            },
-        )
-    }
-
     fn album<'a>(albums: &'a [Album], artist: &str) -> &'a Album {
         albums
             .iter()
@@ -227,45 +203,53 @@ mod tests {
     #[test]
     fn compilation_tracks_group_by_album_artist_and_order_by_disc_and_track() {
         let mut library = MusicLibrary::new();
-        let track_three = add_track(
-            &mut library,
+        let track_three = library.add_track(
             "Music/Compilation/03.flac",
-            Some("Three"),
-            Some("Singer B"),
-            Some("Compilation"),
-            Some("Various Artists"),
-            Some(1),
-            Some(3),
+            AudioMetadata {
+                title: Some("Three".to_owned()),
+                artist: Some("Singer B".to_owned()),
+                album: Some("Compilation".to_owned()),
+                album_artist: Some("Various Artists".to_owned()),
+                disc: Some(1),
+                track: Some(3),
+                ..AudioMetadata::default()
+            },
         );
-        let track_one = add_track(
-            &mut library,
+        let track_one = library.add_track(
             "Music/Compilation/01.flac",
-            Some("One"),
-            Some("Singer A"),
-            Some("Compilation"),
-            Some("Various Artists"),
-            Some(1),
-            Some(1),
+            AudioMetadata {
+                title: Some("One".to_owned()),
+                artist: Some("Singer A".to_owned()),
+                album: Some("Compilation".to_owned()),
+                album_artist: Some("Various Artists".to_owned()),
+                disc: Some(1),
+                track: Some(1),
+                ..AudioMetadata::default()
+            },
         );
-        let disc_two = add_track(
-            &mut library,
+        let disc_two = library.add_track(
             "Music/Compilation/Disc 2/01.flac",
-            Some("Disc Two"),
-            Some("Singer C"),
-            Some("Compilation"),
-            Some("Various Artists"),
-            Some(2),
-            Some(1),
+            AudioMetadata {
+                title: Some("Disc Two".to_owned()),
+                artist: Some("Singer C".to_owned()),
+                album: Some("Compilation".to_owned()),
+                album_artist: Some("Various Artists".to_owned()),
+                disc: Some(2),
+                track: Some(1),
+                ..AudioMetadata::default()
+            },
         );
-        add_track(
-            &mut library,
+        library.add_track(
             "Music/Other/01.flac",
-            Some("Other Album"),
-            Some("Singer D"),
-            Some("Compilation"),
-            Some("Another Artist"),
-            Some(1),
-            Some(1),
+            AudioMetadata {
+                title: Some("Other Album".to_owned()),
+                artist: Some("Singer D".to_owned()),
+                album: Some("Compilation".to_owned()),
+                album_artist: Some("Another Artist".to_owned()),
+                disc: Some(1),
+                track: Some(1),
+                ..AudioMetadata::default()
+            },
         );
 
         let albums = library.albums();
@@ -287,35 +271,38 @@ mod tests {
     #[test]
     fn artists_group_case_insensitively_and_order_tracks_deterministically() {
         let mut library = MusicLibrary::new();
-        let second = add_track(
-            &mut library,
+        let second = library.add_track(
             "Music/Artist/Z Album/02.flac",
-            Some("Second"),
-            Some("Example Artist"),
-            Some("Z Album"),
-            None,
-            Some(1),
-            Some(2),
+            AudioMetadata {
+                title: Some("Second".to_owned()),
+                artist: Some("Example Artist".to_owned()),
+                album: Some("Z Album".to_owned()),
+                disc: Some(1),
+                track: Some(2),
+                ..AudioMetadata::default()
+            },
         );
-        let first = add_track(
-            &mut library,
+        let first = library.add_track(
             "Music/Artist/Z Album/01.flac",
-            Some("First"),
-            Some("example artist"),
-            Some("Z Album"),
-            None,
-            Some(1),
-            Some(1),
+            AudioMetadata {
+                title: Some("First".to_owned()),
+                artist: Some("example artist".to_owned()),
+                album: Some("Z Album".to_owned()),
+                disc: Some(1),
+                track: Some(1),
+                ..AudioMetadata::default()
+            },
         );
-        let other_album = add_track(
-            &mut library,
+        let other_album = library.add_track(
             "Music/Artist/A Album/01.flac",
-            Some("Another Album"),
-            Some("EXAMPLE ARTIST"),
-            Some("A Album"),
-            None,
-            Some(1),
-            Some(1),
+            AudioMetadata {
+                title: Some("Another Album".to_owned()),
+                artist: Some("EXAMPLE ARTIST".to_owned()),
+                album: Some("A Album".to_owned()),
+                disc: Some(1),
+                track: Some(1),
+                ..AudioMetadata::default()
+            },
         );
 
         let artists = library.artists();
@@ -337,26 +324,8 @@ mod tests {
     #[test]
     fn missing_metadata_groups_by_artist_and_album_path_fallbacks() {
         let mut library = MusicLibrary::new();
-        let second = add_track(
-            &mut library,
-            "Music/Artist/Album/02.flac",
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-        );
-        let first = add_track(
-            &mut library,
-            "Music/Artist/Album/01.flac",
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-        );
+        let second = library.add_track("Music/Artist/Album/02.flac", AudioMetadata::default());
+        let first = library.add_track("Music/Artist/Album/01.flac", AudioMetadata::default());
 
         let albums = library.albums();
         assert_eq!(albums.len(), 1);
@@ -369,25 +338,23 @@ mod tests {
     #[test]
     fn updating_a_duplicate_path_keeps_its_id_and_refreshes_grouping() {
         let mut library = MusicLibrary::new();
-        let id = add_track(
-            &mut library,
+        let id = library.add_track(
             "Music/Artist/Song.flac",
-            Some("Song"),
-            Some("Artist"),
-            Some("Old Album"),
-            None,
-            None,
-            None,
+            AudioMetadata {
+                title: Some("Song".to_owned()),
+                artist: Some("Artist".to_owned()),
+                album: Some("Old Album".to_owned()),
+                ..AudioMetadata::default()
+            },
         );
-        let updated_id = add_track(
-            &mut library,
+        let updated_id = library.add_track(
             "Music/Artist/Song.flac",
-            Some("Song"),
-            Some("Artist"),
-            Some("New Album"),
-            None,
-            None,
-            None,
+            AudioMetadata {
+                title: Some("Song".to_owned()),
+                artist: Some("Artist".to_owned()),
+                album: Some("New Album".to_owned()),
+                ..AudioMetadata::default()
+            },
         );
 
         assert_eq!(updated_id, id);

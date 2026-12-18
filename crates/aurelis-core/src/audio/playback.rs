@@ -6,14 +6,14 @@ use std::{
         mpsc,
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use super::{
     channel_converter::AudioChannelConverter,
     decoder_stream::AudioDecoder,
     metadata::AudioMetadata,
-    output::AudioOutput,
+    output::{AudioOutput, OUTPUT_STALL_TIMEOUT},
     resampler::AudioResampler,
     spectrum::{SpectrumShared, SpectrumSnapshot},
     types::AudioSpec,
@@ -299,6 +299,9 @@ impl PlaybackEngine {
     fn start_worker(&mut self) -> Result<(), Box<dyn Error>> {
         println!("Starting playback...");
 
+        // Finish a previous asynchronous stop before reusing shared playback state.
+        self.worker = None;
+        take_pending_seek(&self.pending_seek);
         self.played_frames.store(0, Ordering::Relaxed);
         self.spectrum.clear();
 
@@ -618,7 +621,9 @@ fn run_playback_pipeline(
             }
         }
 
-        while output.pending_samples() > 0 {
+        let mut remaining = output.pending_samples();
+        let mut last_progress = Instant::now();
+        while remaining > 0 {
             match command_rx.try_recv() {
                 Ok(WorkerCommand::Pause) => {
                     output.pause()?;
@@ -633,6 +638,7 @@ fn run_playback_pipeline(
                                     continue 'playback;
                                 }
 
+                                last_progress = Instant::now();
                                 break;
                             }
 
@@ -703,6 +709,13 @@ fn run_playback_pipeline(
             }
 
             thread::sleep(Duration::from_millis(10));
+            let pending = output.pending_samples();
+            if pending < remaining {
+                last_progress = Instant::now();
+            } else if last_progress.elapsed() >= OUTPUT_STALL_TIMEOUT {
+                return Err("Audio output stalled while finishing the track".into());
+            }
+            remaining = pending;
         }
 
         thread::sleep(Duration::from_millis(50));
@@ -746,13 +759,11 @@ fn apply_seek(
     if let Some(pcm) =
         decode_next_output_chunk(decoder, channel_conversion, channel_output_spec, resampler)?
     {
-        if !pcm.samples.is_empty() {
-            output.try_push_samples(&pcm.samples)?;
-        }
-
-        if resume_after_seek {
-            output.resume()?;
-        }
+        output.try_push_samples(&pcm.samples)?;
+    }
+    // A seek to EOF can still leave a resampler tail to drain.
+    if resume_after_seek {
+        output.resume()?;
     }
     Ok(())
 }

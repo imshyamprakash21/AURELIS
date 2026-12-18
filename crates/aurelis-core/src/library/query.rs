@@ -284,38 +284,8 @@ fn append_search_field(normalized: &mut String, value: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        audio::AudioMetadata,
-        library::{MusicLibrary, TrackId},
-    };
+    use crate::{audio::AudioMetadata, library::MusicLibrary};
     use std::{path::Path, time::Duration};
-
-    fn add_track(library: &mut MusicLibrary, path: &str, metadata: AudioMetadata) -> TrackId {
-        library.add_track(path, metadata)
-    }
-
-    fn metadata(
-        title: Option<&str>,
-        artist: Option<&str>,
-        album: Option<&str>,
-        album_artist: Option<&str>,
-        genre: Option<&str>,
-        year: Option<&str>,
-        track: Option<u32>,
-        duration_secs: Option<u64>,
-    ) -> AudioMetadata {
-        AudioMetadata {
-            title: title.map(str::to_owned),
-            artist: artist.map(str::to_owned),
-            album: album.map(str::to_owned),
-            album_artist: album_artist.map(str::to_owned),
-            genre: genre.map(str::to_owned),
-            year: year.map(str::to_owned),
-            track,
-            duration: duration_secs.map(Duration::from_secs),
-            ..AudioMetadata::default()
-        }
-    }
 
     fn query_titles(library: &MusicLibrary, query: &TrackQuery) -> Vec<String> {
         library
@@ -348,47 +318,44 @@ mod tests {
 
     fn sorting_library() -> MusicLibrary {
         let mut library = MusicLibrary::new();
-        add_track(
-            &mut library,
+        library.add_track(
             "z.wav",
-            metadata(
-                Some("Beta"),
-                Some("Zed"),
-                Some("Gamma"),
-                None,
-                Some("Pop"),
-                Some("2002"),
-                Some(2),
-                Some(20),
-            ),
+            AudioMetadata {
+                title: Some("Beta".to_owned()),
+                artist: Some("Zed".to_owned()),
+                album: Some("Gamma".to_owned()),
+                genre: Some("Pop".to_owned()),
+                year: Some("2002".to_owned()),
+                track: Some(2),
+                duration: Some(Duration::from_secs(20)),
+                ..AudioMetadata::default()
+            },
         );
-        add_track(
-            &mut library,
+        library.add_track(
             "m.wav",
-            metadata(
-                Some("Alpha"),
-                Some("Able"),
-                Some("Beta"),
-                None,
-                Some("Rock"),
-                Some("2001"),
-                Some(1),
-                Some(10),
-            ),
+            AudioMetadata {
+                title: Some("Alpha".to_owned()),
+                artist: Some("Able".to_owned()),
+                album: Some("Beta".to_owned()),
+                genre: Some("Rock".to_owned()),
+                year: Some("2001".to_owned()),
+                track: Some(1),
+                duration: Some(Duration::from_secs(10)),
+                ..AudioMetadata::default()
+            },
         );
-        add_track(
-            &mut library,
+        library.add_track(
             "a.wav",
-            metadata(
-                Some("Charlie"),
-                Some("Middle"),
-                Some("Alpha"),
-                None,
-                Some("Jazz"),
-                Some("2003"),
-                Some(3),
-                Some(30),
-            ),
+            AudioMetadata {
+                title: Some("Charlie".to_owned()),
+                artist: Some("Middle".to_owned()),
+                album: Some("Alpha".to_owned()),
+                genre: Some("Jazz".to_owned()),
+                year: Some("2003".to_owned()),
+                track: Some(3),
+                duration: Some(Duration::from_secs(30)),
+                ..AudioMetadata::default()
+            },
         );
         library
     }
@@ -415,19 +382,16 @@ mod tests {
 
         for (index, (title, artist, album, album_artist, genre)) in cases.into_iter().enumerate() {
             let mut library = MusicLibrary::new();
-            add_track(
-                &mut library,
-                &format!("{index}.wav"),
-                metadata(
-                    Some(title),
-                    artist,
-                    album,
-                    album_artist,
-                    genre,
-                    None,
-                    None,
-                    None,
-                ),
+            library.add_track(
+                format!("{index}.wav"),
+                AudioMetadata {
+                    title: Some(title.to_owned()),
+                    artist: artist.map(str::to_owned),
+                    album: album.map(str::to_owned),
+                    album_artist: album_artist.map(str::to_owned),
+                    genre: genre.map(str::to_owned),
+                    ..AudioMetadata::default()
+                },
             );
 
             assert_eq!(
@@ -441,19 +405,12 @@ mod tests {
     #[test]
     fn search_is_case_insensitive_and_substring_based() {
         let mut library = MusicLibrary::new();
-        add_track(
-            &mut library,
+        library.add_track(
             "song.wav",
-            metadata(
-                Some("A Wonderful Day"),
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-            ),
+            AudioMetadata {
+                title: Some("A Wonderful Day".to_owned()),
+                ..AudioMetadata::default()
+            },
         );
 
         assert_eq!(library.query(&TrackQuery::new().search("WONDER")).len(), 1);
@@ -463,19 +420,15 @@ mod tests {
     #[test]
     fn search_matches_all_punctuation_separated_terms_and_rejects_empty_terms() {
         let mut library = MusicLibrary::new();
-        add_track(
-            &mut library,
+        library.add_track(
             "bye.flac",
-            metadata(
-                Some("bye [Altare Remix]"),
-                Some("Ariana Grande"),
-                Some("bye [Altare Remix]"),
-                None,
-                Some("Electronic / Pop"),
-                None,
-                None,
-                None,
-            ),
+            AudioMetadata {
+                title: Some("bye [Altare Remix]".to_owned()),
+                artist: Some("Ariana Grande".to_owned()),
+                album: Some("bye [Altare Remix]".to_owned()),
+                genre: Some("Electronic / Pop".to_owned()),
+                ..AudioMetadata::default()
+            },
         );
 
         assert_eq!(
@@ -502,10 +455,12 @@ mod tests {
     #[test]
     fn search_uses_unicode_aware_lowercase_matching() {
         let mut library = MusicLibrary::new();
-        add_track(
-            &mut library,
+        library.add_track(
             "song.wav",
-            metadata(Some("CAFÉ"), None, None, None, None, None, None, None),
+            AudioMetadata {
+                title: Some("CAFÉ".to_owned()),
+                ..AudioMetadata::default()
+            },
         );
 
         assert_eq!(library.query(&TrackQuery::new().search("café")).len(), 1);
@@ -514,19 +469,16 @@ mod tests {
     #[test]
     fn search_and_filters_ignore_boundary_whitespace_and_imported_nul_padding() {
         let mut library = MusicLibrary::new();
-        add_track(
-            &mut library,
+        library.add_track(
             "song.wav",
-            metadata(
-                Some("  Café\0\0 "),
-                Some(" Beyoncé  Knowles\0"),
-                Some(" Album "),
-                None,
-                Some(" Jazz\t"),
-                Some(" 2024 "),
-                None,
-                None,
-            ),
+            AudioMetadata {
+                title: Some("  Café\0\0 ".to_owned()),
+                artist: Some(" Beyoncé  Knowles\0".to_owned()),
+                album: Some(" Album ".to_owned()),
+                genre: Some(" Jazz\t".to_owned()),
+                year: Some(" 2024 ".to_owned()),
+                ..AudioMetadata::default()
+            },
         );
 
         let query = TrackQuery::new()
@@ -547,33 +499,21 @@ mod tests {
     #[test]
     fn artist_filter_is_exact_and_case_insensitive() {
         let mut library = MusicLibrary::new();
-        add_track(
-            &mut library,
+        library.add_track(
             "one.wav",
-            metadata(
-                Some("One"),
-                Some("Justin Bieber"),
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-            ),
+            AudioMetadata {
+                title: Some("One".to_owned()),
+                artist: Some("Justin Bieber".to_owned()),
+                ..AudioMetadata::default()
+            },
         );
-        add_track(
-            &mut library,
+        library.add_track(
             "two.wav",
-            metadata(
-                Some("Two"),
-                Some("Justin Bieber Jr"),
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-            ),
+            AudioMetadata {
+                title: Some("Two".to_owned()),
+                artist: Some("Justin Bieber Jr".to_owned()),
+                ..AudioMetadata::default()
+            },
         );
 
         assert_eq!(
@@ -585,33 +525,21 @@ mod tests {
     #[test]
     fn album_filter_is_exact_and_case_insensitive() {
         let mut library = MusicLibrary::new();
-        add_track(
-            &mut library,
+        library.add_track(
             "one.wav",
-            metadata(
-                Some("One"),
-                None,
-                Some("Believe"),
-                None,
-                None,
-                None,
-                None,
-                None,
-            ),
+            AudioMetadata {
+                title: Some("One".to_owned()),
+                album: Some("Believe".to_owned()),
+                ..AudioMetadata::default()
+            },
         );
-        add_track(
-            &mut library,
+        library.add_track(
             "two.wav",
-            metadata(
-                Some("Two"),
-                None,
-                Some("Believe Deluxe"),
-                None,
-                None,
-                None,
-                None,
-                None,
-            ),
+            AudioMetadata {
+                title: Some("Two".to_owned()),
+                album: Some("Believe Deluxe".to_owned()),
+                ..AudioMetadata::default()
+            },
         );
 
         assert_eq!(
@@ -623,24 +551,21 @@ mod tests {
     #[test]
     fn genre_filter_is_exact_and_case_insensitive() {
         let mut library = MusicLibrary::new();
-        add_track(
-            &mut library,
+        library.add_track(
             "one.wav",
-            metadata(Some("One"), None, None, None, Some("Pop"), None, None, None),
+            AudioMetadata {
+                title: Some("One".to_owned()),
+                genre: Some("Pop".to_owned()),
+                ..AudioMetadata::default()
+            },
         );
-        add_track(
-            &mut library,
+        library.add_track(
             "two.wav",
-            metadata(
-                Some("Two"),
-                None,
-                None,
-                None,
-                Some("Pop Rock"),
-                None,
-                None,
-                None,
-            ),
+            AudioMetadata {
+                title: Some("Two".to_owned()),
+                genre: Some("Pop Rock".to_owned()),
+                ..AudioMetadata::default()
+            },
         );
 
         assert_eq!(
@@ -652,33 +577,21 @@ mod tests {
     #[test]
     fn year_filter_matches_the_stored_date_string_exactly() {
         let mut library = MusicLibrary::new();
-        add_track(
-            &mut library,
+        library.add_track(
             "one.wav",
-            metadata(
-                Some("One"),
-                None,
-                None,
-                None,
-                None,
-                Some("2020"),
-                None,
-                None,
-            ),
+            AudioMetadata {
+                title: Some("One".to_owned()),
+                year: Some("2020".to_owned()),
+                ..AudioMetadata::default()
+            },
         );
-        add_track(
-            &mut library,
+        library.add_track(
             "two.wav",
-            metadata(
-                Some("Two"),
-                None,
-                None,
-                None,
-                None,
-                Some("2020-05-01"),
-                None,
-                None,
-            ),
+            AudioMetadata {
+                title: Some("Two".to_owned()),
+                year: Some("2020-05-01".to_owned()),
+                ..AudioMetadata::default()
+            },
         );
 
         assert_eq!(
@@ -690,61 +603,48 @@ mod tests {
     #[test]
     fn album_artist_and_inclusive_duration_bounds_combine() {
         let mut library = MusicLibrary::new();
-        add_track(
-            &mut library,
+        library.add_track(
             "minimum.wav",
-            metadata(
-                Some("At minimum"),
-                Some("Guest A"),
-                Some("Compilation"),
-                Some("Various Artists"),
-                None,
-                None,
-                None,
-                Some(60),
-            ),
+            AudioMetadata {
+                title: Some("At minimum".to_owned()),
+                artist: Some("Guest A".to_owned()),
+                album: Some("Compilation".to_owned()),
+                album_artist: Some("Various Artists".to_owned()),
+                duration: Some(Duration::from_secs(60)),
+                ..AudioMetadata::default()
+            },
         );
-        add_track(
-            &mut library,
+        library.add_track(
             "maximum.wav",
-            metadata(
-                Some("At maximum"),
-                Some("Guest B"),
-                Some("Compilation"),
-                Some("Various Artists"),
-                None,
-                None,
-                None,
-                Some(180),
-            ),
+            AudioMetadata {
+                title: Some("At maximum".to_owned()),
+                artist: Some("Guest B".to_owned()),
+                album: Some("Compilation".to_owned()),
+                album_artist: Some("Various Artists".to_owned()),
+                duration: Some(Duration::from_secs(180)),
+                ..AudioMetadata::default()
+            },
         );
-        add_track(
-            &mut library,
+        library.add_track(
             "wrong-artist.wav",
-            metadata(
-                Some("Other album artist"),
-                Some("Guest C"),
-                Some("Compilation"),
-                Some("Another Artist"),
-                None,
-                None,
-                None,
-                Some(90),
-            ),
+            AudioMetadata {
+                title: Some("Other album artist".to_owned()),
+                artist: Some("Guest C".to_owned()),
+                album: Some("Compilation".to_owned()),
+                album_artist: Some("Another Artist".to_owned()),
+                duration: Some(Duration::from_secs(90)),
+                ..AudioMetadata::default()
+            },
         );
-        add_track(
-            &mut library,
+        library.add_track(
             "unknown-duration.wav",
-            metadata(
-                Some("Unknown duration"),
-                Some("Guest D"),
-                Some("Compilation"),
-                Some("Various Artists"),
-                None,
-                None,
-                None,
-                None,
-            ),
+            AudioMetadata {
+                title: Some("Unknown duration".to_owned()),
+                artist: Some("Guest D".to_owned()),
+                album: Some("Compilation".to_owned()),
+                album_artist: Some("Various Artists".to_owned()),
+                ..AudioMetadata::default()
+            },
         );
 
         let query = TrackQuery::new()
@@ -764,33 +664,27 @@ mod tests {
     #[test]
     fn filters_combine_with_and_semantics() {
         let mut library = MusicLibrary::new();
-        add_track(
-            &mut library,
+        library.add_track(
             "one.wav",
-            metadata(
-                Some("One"),
-                Some("Justin Bieber"),
-                Some("Believe"),
-                None,
-                Some("Pop"),
-                Some("2012"),
-                None,
-                None,
-            ),
+            AudioMetadata {
+                title: Some("One".to_owned()),
+                artist: Some("Justin Bieber".to_owned()),
+                album: Some("Believe".to_owned()),
+                genre: Some("Pop".to_owned()),
+                year: Some("2012".to_owned()),
+                ..AudioMetadata::default()
+            },
         );
-        add_track(
-            &mut library,
+        library.add_track(
             "two.wav",
-            metadata(
-                Some("Two"),
-                Some("Justin Bieber"),
-                Some("Believe"),
-                None,
-                Some("R&B"),
-                Some("2012"),
-                None,
-                None,
-            ),
+            AudioMetadata {
+                title: Some("Two".to_owned()),
+                artist: Some("Justin Bieber".to_owned()),
+                album: Some("Believe".to_owned()),
+                genre: Some("R&B".to_owned()),
+                year: Some("2012".to_owned()),
+                ..AudioMetadata::default()
+            },
         );
 
         assert_eq!(
@@ -809,47 +703,29 @@ mod tests {
     #[test]
     fn search_and_filters_combine_with_and_semantics() {
         let mut library = MusicLibrary::new();
-        add_track(
-            &mut library,
+        library.add_track(
             "one.wav",
-            metadata(
-                Some("Love Yourself"),
-                Some("Justin Bieber"),
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-            ),
+            AudioMetadata {
+                title: Some("Love Yourself".to_owned()),
+                artist: Some("Justin Bieber".to_owned()),
+                ..AudioMetadata::default()
+            },
         );
-        add_track(
-            &mut library,
+        library.add_track(
             "two.wav",
-            metadata(
-                Some("Love Yourself"),
-                Some("Another Artist"),
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-            ),
+            AudioMetadata {
+                title: Some("Love Yourself".to_owned()),
+                artist: Some("Another Artist".to_owned()),
+                ..AudioMetadata::default()
+            },
         );
-        add_track(
-            &mut library,
+        library.add_track(
             "three.wav",
-            metadata(
-                Some("Purpose"),
-                Some("Justin Bieber"),
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-            ),
+            AudioMetadata {
+                title: Some("Purpose".to_owned()),
+                artist: Some("Justin Bieber".to_owned()),
+                ..AudioMetadata::default()
+            },
         );
 
         assert_eq!(
@@ -903,8 +779,7 @@ mod tests {
     #[test]
     fn disc_sort_orders_by_disc_then_track_and_places_missing_values_first() {
         let mut library = MusicLibrary::new();
-        add_track(
-            &mut library,
+        library.add_track(
             "disc-two.wav",
             AudioMetadata {
                 title: Some("Disc Two".to_owned()),
@@ -913,8 +788,7 @@ mod tests {
                 ..AudioMetadata::default()
             },
         );
-        add_track(
-            &mut library,
+        library.add_track(
             "disc-one-track-two.wav",
             AudioMetadata {
                 title: Some("Disc One Track Two".to_owned()),
@@ -923,8 +797,7 @@ mod tests {
                 ..AudioMetadata::default()
             },
         );
-        add_track(
-            &mut library,
+        library.add_track(
             "disc-one-track-one.wav",
             AudioMetadata {
                 title: Some("Disc One Track One".to_owned()),
@@ -933,8 +806,7 @@ mod tests {
                 ..AudioMetadata::default()
             },
         );
-        add_track(
-            &mut library,
+        library.add_track(
             "unknown-disc.wav",
             AudioMetadata {
                 title: Some("Unknown Disc".to_owned()),
@@ -957,38 +829,32 @@ mod tests {
     #[test]
     fn missing_sort_metadata_has_deterministic_option_order() {
         let mut library = MusicLibrary::new();
-        add_track(
-            &mut library,
+        library.add_track(
             "missing.wav",
-            metadata(Some("Missing"), None, None, None, None, None, None, None),
+            AudioMetadata {
+                title: Some("Missing".to_owned()),
+                ..AudioMetadata::default()
+            },
         );
-        add_track(
-            &mut library,
+        library.add_track(
             "present-later.wav",
-            metadata(
-                Some("Later"),
-                None,
-                None,
-                None,
-                None,
-                Some("2022"),
-                Some(2),
-                Some(20),
-            ),
+            AudioMetadata {
+                title: Some("Later".to_owned()),
+                year: Some("2022".to_owned()),
+                track: Some(2),
+                duration: Some(Duration::from_secs(20)),
+                ..AudioMetadata::default()
+            },
         );
-        add_track(
-            &mut library,
+        library.add_track(
             "present-first.wav",
-            metadata(
-                Some("First"),
-                None,
-                None,
-                None,
-                None,
-                Some("2020"),
-                Some(1),
-                Some(10),
-            ),
+            AudioMetadata {
+                title: Some("First".to_owned()),
+                year: Some("2020".to_owned()),
+                track: Some(1),
+                duration: Some(Duration::from_secs(10)),
+                ..AudioMetadata::default()
+            },
         );
 
         for sort_key in [SortKey::Year, SortKey::TrackNumber, SortKey::Duration] {
@@ -1013,15 +879,19 @@ mod tests {
     #[test]
     fn equal_sort_values_use_track_id_as_fixed_ascending_tie_breaker() {
         let mut library = MusicLibrary::new();
-        let first_id = add_track(
-            &mut library,
+        let first_id = library.add_track(
             "z.wav",
-            metadata(Some("Same"), None, None, None, None, None, None, None),
+            AudioMetadata {
+                title: Some("Same".to_owned()),
+                ..AudioMetadata::default()
+            },
         );
-        let second_id = add_track(
-            &mut library,
+        let second_id = library.add_track(
             "a.wav",
-            metadata(Some("Same"), None, None, None, None, None, None, None),
+            AudioMetadata {
+                title: Some("Same".to_owned()),
+                ..AudioMetadata::default()
+            },
         );
 
         for order in [SortOrder::Ascending, SortOrder::Descending] {
@@ -1034,10 +904,12 @@ mod tests {
     #[test]
     fn query_returns_read_only_library_references_without_mutating_tracks() {
         let mut library = MusicLibrary::new();
-        let id = add_track(
-            &mut library,
+        let id = library.add_track(
             "song.wav",
-            metadata(Some("Original"), None, None, None, None, None, None, None),
+            AudioMetadata {
+                title: Some("Original".to_owned()),
+                ..AudioMetadata::default()
+            },
         );
         let original_len = library.len();
         let original_title = library.get(id).unwrap().metadata().title.clone();

@@ -1,5 +1,6 @@
 # Rust build artifacts
 /target/
+/AURELIS.exe
 
 # IDE settings
 .vscode/

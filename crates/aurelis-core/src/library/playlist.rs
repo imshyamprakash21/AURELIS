@@ -207,7 +207,7 @@ impl PlaylistCollection {
             .collect()
     }
 
-    /// Save this collection as a JSON file at `path`.
+    /// Save this collection as a JSON file at `path`, replacing it atomically.
     pub fn save_to_path(&self, path: impl AsRef<Path>) -> Result<(), PlaylistError> {
         let path = path.as_ref();
         let contents = serde_json::to_vec_pretty(self).map_err(PlaylistError::Serialization)?;
@@ -503,7 +503,10 @@ mod tests {
         let collection = PlaylistCollection::new();
         collection.save_to_path(&path).unwrap();
         assert_eq!(fs::read(other).unwrap(), b"unchanged");
-        assert_eq!(PlaylistCollection::load_from_path(path).unwrap(), collection);
+        assert_eq!(
+            PlaylistCollection::load_from_path(path).unwrap(),
+            collection
+        );
     }
 
     #[cfg(unix)]
@@ -526,6 +529,55 @@ mod tests {
         symlink(&other, &path).unwrap();
         assert!(PlaylistCollection::load_from_path(&path).is_err());
         assert!(collection.save_to_path(&path).is_err());
+    }
+
+    #[test]
+    fn replaces_existing_playlist_file() {
+        let directory = TestDirectory::new();
+        let path = directory.path().join("playlists.json");
+        let mut collection = PlaylistCollection::new();
+        let playlist_id = collection.create_playlist("Favorites").unwrap();
+        collection.save_to_path(&path).unwrap();
+
+        collection
+            .rename_playlist(playlist_id, "Road trip")
+            .unwrap();
+        collection.save_to_path(&path).unwrap();
+
+        assert_eq!(
+            PlaylistCollection::load_from_path(&path).unwrap(),
+            collection
+        );
+        assert_eq!(
+            fs::read_dir(directory.path())
+                .unwrap()
+                .filter_map(Result::ok)
+                .filter(|entry| entry.file_name().to_string_lossy().starts_with(".aurelis-"))
+                .count(),
+            0
+        );
+    }
+
+    #[test]
+    fn failed_playlist_save_preserves_destination_and_cleans_temporary_file() {
+        let directory = TestDirectory::new();
+        let destination = directory.path().join("playlists.json");
+        fs::create_dir(&destination).unwrap();
+        let sentinel = destination.join("keep.txt");
+        fs::write(&sentinel, b"keep this data").unwrap();
+        let collection = PlaylistCollection::new();
+
+        assert!(collection.save_to_path(&destination).is_err());
+
+        assert_eq!(fs::read(&sentinel).unwrap(), b"keep this data");
+        assert_eq!(
+            fs::read_dir(directory.path())
+                .unwrap()
+                .filter_map(Result::ok)
+                .filter(|entry| entry.file_name().to_string_lossy().starts_with(".aurelis-"))
+                .count(),
+            0
+        );
     }
 
     #[test]

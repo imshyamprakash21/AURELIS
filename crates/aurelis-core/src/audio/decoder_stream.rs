@@ -112,12 +112,17 @@ impl AudioDecoder {
             }
         };
 
-        if sample_rate == 0 {
-            return Err("Decoded audio reported an invalid sample rate".into());
+        // Keep malformed rates from driving excessive FFT and output buffer allocations.
+        if !(1_000..=768_000).contains(&sample_rate) {
+            return Err("Audio sample rate outside the supported 1–768 kHz range".into());
         }
 
         if channels == 0 {
             return Err("Decoded audio reported zero channels".into());
+        }
+
+        if chunk_frames > isize::MAX as usize / size_of::<f32>() / channels {
+            return Err("PCM chunk size exceeds the addressable buffer size".into());
         }
 
         let spec = AudioSpec::new(sample_rate, channels);
@@ -159,7 +164,7 @@ impl AudioDecoder {
                     return Err("Decoder reset required".into());
                 }
 
-                Err(Error::IoError(_)) => {
+                Err(Error::IoError(error)) if error.kind() == std::io::ErrorKind::UnexpectedEof => {
                     return Err("Unexpected end of file while reading audio".into());
                 }
 
@@ -290,7 +295,7 @@ impl AudioDecoder {
                     return Err("Decoder reset required".into());
                 }
 
-                Err(Error::IoError(_)) => {
+                Err(Error::IoError(error)) if error.kind() == std::io::ErrorKind::UnexpectedEof => {
                     self.finished = true;
                     break;
                 }
@@ -414,7 +419,7 @@ mod tests {
             let sequence = NEXT_TEMP_DIRECTORY.fetch_add(1, Ordering::Relaxed);
             let path = std::env::temp_dir()
                 .join(format!("aurelis-decoder-{}-{sequence}", std::process::id()));
-            fs::create_dir_all(&path).expect("create decoder test directory");
+            fs::create_dir(&path).expect("create decoder test directory");
             Self(path)
         }
 
@@ -448,6 +453,18 @@ mod tests {
             bytes.extend_from_slice(&sample.to_le_bytes());
         }
         fs::write(path, bytes).expect("write decoder test WAV file");
+    }
+
+    #[test]
+    fn rejects_extreme_rates_and_unrepresentable_pcm_buffers() {
+        let directory = TemporaryDirectory::new();
+        let path = directory.path().join("limits.wav");
+        for rate in [1, 1_000_000] {
+            write_pcm_wav(&path, rate, &[1, 2]);
+            assert!(AudioDecoder::open(&path).is_err());
+        }
+        write_pcm_wav(&path, 44_100, &[1, 2]);
+        assert!(AudioDecoder::open_with_chunk_size(path, usize::MAX).is_err());
     }
 
     #[test]

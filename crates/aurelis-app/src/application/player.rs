@@ -499,6 +499,126 @@ pub(crate) fn run_playback_controls<T: PlaybackControlTarget>(
     }
 }
 
+pub(crate) fn run_direct_playback(first: String) {
+    let path = first;
+
+    println!("Opening: {}\n", path);
+
+    let mut engine = match PlaybackEngine::open(&path) {
+        Ok(engine) => engine,
+
+        Err(error) => {
+            eprintln!("Failed to initialize playback for '{path}': {error}");
+
+            return;
+        }
+    };
+    let metadata = engine.metadata();
+
+    let output = engine.output_spec();
+
+    println!("Now Playing");
+
+    println!("────────────────────────");
+
+    print_field("Title", metadata.title.as_deref());
+
+    print_field("Artist", metadata.artist.as_deref());
+
+    print_field("Album", metadata.album.as_deref());
+
+    print_field("Genre", metadata.genre.as_deref());
+
+    print_field("Year", metadata.year.as_deref());
+
+    println!(
+        "{:<12}: {}",
+        "Track",
+        metadata
+            .track
+            .map(|n| n.to_string())
+            .unwrap_or_else(|| { "-".to_string() })
+    );
+
+    println!("{:<12}: {}", "Duration", metadata.duration_string());
+
+    println!(
+        "{:<12}: {}",
+        "Codec",
+        if metadata.codec.is_empty() {
+            "Unknown"
+        } else {
+            &metadata.codec
+        }
+    );
+
+    println!(
+        "{:<12}: {}",
+        "Sample Rate",
+        metadata
+            .sample_rate
+            .map(|rate| { format!("{rate} Hz") })
+            .unwrap_or_else(|| { "Unknown".to_string() })
+    );
+
+    println!(
+        "{:<12}: {}",
+        "Bit Depth",
+        metadata
+            .bit_depth
+            .map(|b| { format!("{b}-bit") })
+            .unwrap_or_else(|| { "Unknown".to_string() })
+    );
+
+    println!(
+        "{:<12}: {}",
+        "Channels",
+        metadata
+            .channels
+            .map(|c| { c.to_string() })
+            .unwrap_or_else(|| { "Unknown".to_string() })
+    );
+
+    println!();
+
+    println!(
+        "Output      : {} Hz | {} ch",
+        output.sample_rate, output.channels
+    );
+
+    if engine.is_resampling() {
+        println!(
+            "Resampling  : Enabled ({} → {} Hz)",
+            metadata.sample_rate.unwrap_or(0),
+            output.sample_rate
+        );
+    } else {
+        println!("Resampling  : Disabled in AURELIS (source and output rates match)");
+    }
+
+    if engine.is_channel_conversion() {
+        println!(
+            "Channels    : Converted ({} → {})",
+            metadata.channels.unwrap_or(0),
+            output.channels
+        );
+    } else {
+        println!("Channels    : Native");
+    }
+
+    println!();
+
+    if let Err(error) = engine.play() {
+        eprintln!("Playback failed: {error}");
+
+        return;
+    }
+
+    if let Err(error) = run_playback_controls(&mut engine, None) {
+        eprintln!("Playback failed: {error}");
+    }
+}
+
 #[cfg(test)]
 mod artwork_presentation_tests {
     use std::{
@@ -651,125 +771,5 @@ mod artwork_presentation_tests {
             artwork_display_for_track(&library, Some(track_id), &mut cache),
             expected("JPEG", "file: cover.jpeg")
         );
-    }
-}
-
-pub(crate) fn run_direct_playback(first: String) {
-    let path = first;
-
-    println!("Opening: {}\n", path);
-
-    let mut engine = match PlaybackEngine::open(&path) {
-        Ok(engine) => engine,
-
-        Err(error) => {
-            eprintln!("Failed to initialize playback for '{path}': {error}");
-
-            return;
-        }
-    };
-    let metadata = engine.metadata();
-
-    let output = engine.output_spec();
-
-    println!("Now Playing");
-
-    println!("────────────────────────");
-
-    print_field("Title", metadata.title.as_deref());
-
-    print_field("Artist", metadata.artist.as_deref());
-
-    print_field("Album", metadata.album.as_deref());
-
-    print_field("Genre", metadata.genre.as_deref());
-
-    print_field("Year", metadata.year.as_deref());
-
-    println!(
-        "{:<12}: {}",
-        "Track",
-        metadata
-            .track
-            .map(|n| n.to_string())
-            .unwrap_or_else(|| { "-".to_string() })
-    );
-
-    println!("{:<12}: {}", "Duration", metadata.duration_string());
-
-    println!(
-        "{:<12}: {}",
-        "Codec",
-        if metadata.codec.is_empty() {
-            "Unknown"
-        } else {
-            &metadata.codec
-        }
-    );
-
-    println!(
-        "{:<12}: {}",
-        "Sample Rate",
-        metadata
-            .sample_rate
-            .map(|rate| { format!("{rate} Hz") })
-            .unwrap_or_else(|| { "Unknown".to_string() })
-    );
-
-    println!(
-        "{:<12}: {}",
-        "Bit Depth",
-        metadata
-            .bit_depth
-            .map(|b| { format!("{b}-bit") })
-            .unwrap_or_else(|| { "Unknown".to_string() })
-    );
-
-    println!(
-        "{:<12}: {}",
-        "Channels",
-        metadata
-            .channels
-            .map(|c| { c.to_string() })
-            .unwrap_or_else(|| { "Unknown".to_string() })
-    );
-
-    println!();
-
-    println!(
-        "Output      : {} Hz | {} ch",
-        output.sample_rate, output.channels
-    );
-
-    if engine.is_resampling() {
-        println!(
-            "Resampling  : Enabled ({} → {} Hz)",
-            metadata.sample_rate.unwrap_or(0),
-            output.sample_rate
-        );
-    } else {
-        println!("Resampling  : Disabled in AURELIS (source and output rates match)");
-    }
-
-    if engine.is_channel_conversion() {
-        println!(
-            "Channels    : Converted ({} → {})",
-            metadata.channels.unwrap_or(0),
-            output.channels
-        );
-    } else {
-        println!("Channels    : Native");
-    }
-
-    println!();
-
-    if let Err(error) = engine.play() {
-        eprintln!("Playback failed: {error}");
-
-        return;
-    }
-
-    if let Err(error) = run_playback_controls(&mut engine, None) {
-        eprintln!("Playback failed: {error}");
     }
 }

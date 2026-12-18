@@ -11,7 +11,7 @@ use crate::audio::album_art::{extract_album_art, read_artwork_file};
 pub use crate::audio::album_art::{AlbumArt as Artwork, ArtworkFormat, ArtworkSource};
 
 const MAX_CACHED_TRACKS: usize = 512;
-const MAX_CACHED_ARTWORK_BYTES: usize = 128 * 1024 * 1024;
+const MAX_CACHED_ARTWORK_BYTES: usize = crate::audio::album_art::MAX_ARTWORK_BYTES;
 
 const EXPLICIT_ARTWORK_NAMES: &[&str] = &[
     "albumart.jpg",

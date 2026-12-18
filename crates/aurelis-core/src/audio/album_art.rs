@@ -1,6 +1,6 @@
 use std::{
     error::Error,
-    fs::{self, File},
+    fs::File,
     io,
     path::{Path, PathBuf},
 };
@@ -87,9 +87,9 @@ impl AlbumArt {
         &self.source
     }
 
-    /// Save the encoded image bytes to a file.
+    /// Save the encoded image bytes using same-directory atomic replacement.
     pub fn save<P: AsRef<Path>>(&self, output_path: P) -> io::Result<()> {
-        fs::write(output_path, &self.data)
+        crate::local_file::save_atomically(output_path.as_ref(), &self.data)
     }
 
     fn from_bytes(data: Vec<u8>, source: ArtworkSource) -> Option<Self> {
@@ -102,7 +102,14 @@ impl AlbumArt {
     }
 
     fn from_visual(visual: &Visual) -> Option<Self> {
-        Self::from_bytes(visual.data.to_vec(), ArtworkSource::Embedded)
+        if visual.data.len() > MAX_ARTWORK_BYTES {
+            return None;
+        }
+        Some(Self {
+            format: detect_format(&visual.data)?,
+            data: visual.data.clone(),
+            source: ArtworkSource::Embedded,
+        })
     }
 }
 
@@ -139,8 +146,11 @@ pub fn extract_album_art<P: AsRef<Path>>(path: P) -> Result<Option<AlbumArt>, Bo
     Ok(artwork)
 }
 
+pub(crate) const MAX_ARTWORK_BYTES: usize = 128 * 1024 * 1024;
+
 pub(crate) fn read_artwork_file(path: &Path, limit: u64) -> Option<AlbumArt> {
-    let data = crate::local_file::read_limited(path, limit, "artwork exceeds the size limit").ok()?;
+    let data =
+        crate::local_file::read_limited(path, limit, "artwork exceeds the size limit").ok()?;
     AlbumArt::from_bytes(
         data,
         ArtworkSource::FileSystem {

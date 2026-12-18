@@ -1,14 +1,14 @@
-//! Headless end-to-end check of the decode -> resample path.
+//! End-to-end checks of the decode -> resample path.
 //!
 //! The loop below mirrors `decode_next_output_chunk` and the end-of-stream
 //! flush in `playback.rs`, so a regression there shows up here.
 //!
-//! No audio device needed: this drives AudioDecoder + AudioResampler with the
+//! The default suite drives AudioDecoder + AudioResampler with the
 //! same process()/process_final()/flush() sequence that PlaybackEngine uses,
 //! on synthetic WAV files whose length is chosen to stress the final chunk.
 //!
 //! It verifies that no real audio is lost at the end of a track, for every
-//! source rate AURELIS cares about.
+//! source rate AURELIS cares about. The opt-in Windows check uses a real device.
 
 use std::f64::consts::PI;
 use std::io::{BufWriter, Write};
@@ -22,11 +22,22 @@ const OUT_RATE: u32 = 48_000;
 const AMPLITUDE: f64 = 0.8;
 const TOLERANCE_FRAMES: i64 = 16;
 
+struct TestWav(PathBuf);
+
+impl Drop for TestWav {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
 /// Write a stereo 16-bit PCM WAV containing a sine wave.
-fn write_wav(path: &Path, rate: u32, frames: usize, freq: f64) {
+fn write_wav(name: &str, rate: u32, frames: usize, freq: f64) -> TestWav {
     let channels = 2u16;
     let data_len = (frames * channels as usize * 2) as u32;
-    let mut f = BufWriter::new(std::fs::File::create(path).unwrap());
+    let path = std::env::temp_dir().join(format!("aurelis_{}_{name}.wav", std::process::id()));
+    let file = std::fs::File::create_new(&path).unwrap();
+    let wav = TestWav(path);
+    let mut f = BufWriter::new(file);
 
     f.write_all(b"RIFF").unwrap();
     f.write_all(&(36 + data_len).to_le_bytes()).unwrap();
@@ -50,6 +61,7 @@ fn write_wav(path: &Path, rate: u32, frames: usize, freq: f64) {
         }
     }
     f.flush().unwrap();
+    wav
 }
 
 /// Same loop as playback_worker. Returns the left channel.
@@ -94,8 +106,56 @@ fn last_audible(buf: &[f32]) -> usize {
         .expect("no audio found")
 }
 
-fn temp_wav(name: &str) -> PathBuf {
-    std::env::temp_dir().join(format!("aurelis_{name}.wav"))
+#[cfg(windows)]
+#[test]
+#[ignore = "plays a quiet tone on the default Windows output device"]
+fn windows_audio_output() -> Result<(), Box<dyn std::error::Error>> {
+    use aurelis_core::audio::{PlaybackEndReason, PlaybackEngine};
+    use std::time::{Duration, Instant};
+
+    let wav = write_wav("output", 44_100, 44_100 * 3, 440.0);
+    let mut player = PlaybackEngine::open(wav.0.to_str().unwrap())?;
+    player.set_volume(0.025);
+    println!("Output device format: {:?}", player.output_spec());
+    player.play()?;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut signal = false;
+    let mut controls_checked = false;
+    let result = loop {
+        if let Some(end) = player.poll_end() {
+            break end;
+        }
+        if Instant::now() >= deadline {
+            break Err("Windows playback timed out".into());
+        }
+        signal |= player
+            .spectrum_snapshot()
+            .bands()
+            .iter()
+            .any(|&level| level > 0.0);
+        if !controls_checked && player.position() >= Duration::from_millis(400) {
+            player.pause();
+            std::thread::sleep(Duration::from_millis(150));
+            let paused = player.position();
+            std::thread::sleep(Duration::from_millis(150));
+            assert_eq!(player.position(), paused);
+            player.seek_by_seconds(1)?;
+            assert!(player.position() >= paused + Duration::from_millis(990));
+            player.resume();
+            controls_checked = true;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert_eq!(result?, PlaybackEndReason::Completed);
+    assert!(controls_checked);
+    assert!(signal);
+    assert!(player.position() >= Duration::from_millis(2900));
+    player.play()?;
+    player.stop();
+    player.play()?;
+    player.stop();
+    assert_eq!(player.wait_end()?, PlaybackEndReason::Stopped);
+    Ok(())
 }
 
 /// Number of real-audio frames, measured as (last audible - first audible).
@@ -119,12 +179,10 @@ fn final_chunk_and_flush_preserve_the_whole_tail() {
     ];
 
     for (rate, frames, label) in cases {
-        let path = temp_wav(&format!("tail_{rate}_{frames}"));
-        write_wav(&path, rate, frames, 1000.0);
+        let wav = write_wav("tail", rate, frames, 1000.0);
 
         let ideal = (frames as f64 * OUT_RATE as f64 / rate as f64).round() as i64;
-        let out = run_pipeline(&path, true);
-        let _ = std::fs::remove_file(&path);
+        let out = run_pipeline(&wav.0, true);
 
         let span = audible_span(&out);
         assert!(
@@ -148,12 +206,10 @@ fn flush_is_required_when_the_last_chunk_is_full() {
     // (or nearly), the resampler's delay line still holds real audio, and
     // skipping flush() drops it.
     let frames = 48 * 4096; // exact multiple
-    let path = temp_wav("flush_required");
-    write_wav(&path, 44_100, frames, 1000.0);
+    let wav = write_wav("flush_required", 44_100, frames, 1000.0);
 
-    let with_flush = run_pipeline(&path, true);
-    let without_flush = run_pipeline(&path, false);
-    let _ = std::fs::remove_file(&path);
+    let with_flush = run_pipeline(&wav.0, true);
+    let without_flush = run_pipeline(&wav.0, false);
 
     assert!(
         audible_span(&with_flush) > audible_span(&without_flush),
