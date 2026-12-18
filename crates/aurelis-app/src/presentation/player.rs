@@ -457,7 +457,7 @@ pub(crate) fn print_controls(queue_enabled: bool) {
             ("n", "Next track"),
             ("b", "Previous track"),
             ("c", "Clear queue"),
-            ("status", "Track and artwork details"),
+            ("d", "Track and artwork details"),
             ("s", "Stop"),
             ("q", "Quit"),
         ]
@@ -466,7 +466,7 @@ pub(crate) fn print_controls(queue_enabled: bool) {
             ("← / →", "Seek 5 seconds"),
             ("p", "Pause"),
             ("r", "Resume"),
-            ("status", "Technical details"),
+            ("d", "Technical details"),
             ("s", "Stop"),
             ("q", "Quit"),
         ]

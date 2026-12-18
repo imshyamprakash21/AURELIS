@@ -168,11 +168,7 @@ fn read_external_artwork(path: &Path) -> Option<Artwork> {
 }
 
 fn read_external_artwork_with_limit(path: &Path, maximum_bytes: u64) -> Option<Artwork> {
-    if fs::metadata(path).ok()?.len() > maximum_bytes {
-        return None;
-    }
-
-    read_artwork_file(path)
+    read_artwork_file(path, maximum_bytes)
 }
 
 fn prefer_embedded_artwork<T>(
@@ -193,6 +189,15 @@ fn external_artwork_paths(track_path: &Path) -> Vec<PathBuf> {
     let mut files: Vec<PathBuf> = entries
         .filter_map(Result::ok)
         .filter_map(|entry| {
+            let name = entry.file_name();
+            let name = name.to_str()?;
+            if !EXPLICIT_ARTWORK_NAMES
+                .iter()
+                .chain(COMMON_ARTWORK_NAMES)
+                .any(|candidate| name.eq_ignore_ascii_case(candidate))
+            {
+                return None;
+            }
             entry
                 .file_type()
                 .ok()
@@ -200,7 +205,7 @@ fn external_artwork_paths(track_path: &Path) -> Vec<PathBuf> {
                 .map(|_| entry.path())
         })
         .collect();
-    files.sort_by_key(|path| {
+    files.sort_by_cached_key(|path| {
         let name = path
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())

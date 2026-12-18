@@ -1,7 +1,6 @@
 use std::{
     collections::{BTreeMap, HashSet},
-    fs::{self, File},
-    io::{self, Write},
+    fs, io,
     path::{Path, PathBuf},
     time::UNIX_EPOCH,
 };
@@ -70,6 +69,9 @@ pub(super) fn scan_directory_cached(library: &mut MusicLibrary, root: &Path) -> 
             .collect(),
         ..ScanReport::default()
     };
+    if root_failed {
+        return report;
+    }
     let mut incomplete_scan = !report.issues.is_empty();
     let disk_cache = read_index(&index_path)
         .ok()
@@ -175,15 +177,10 @@ pub(super) fn scan_directory_cached(library: &mut MusicLibrary, root: &Path) -> 
         }
     }
 
-    // Keep cached entries from unreadable subdirectories until a complete
-    // directory pass can confirm that those files were removed.
-    if incomplete_scan {
-        updated_index.extend(cached_by_path.into_values());
-    } else {
-        index_changed |= !cached_by_path.is_empty();
-    }
-
-    updated_index.sort_by(|left, right| left.path.cmp(&right.path));
+    // Discovery already returns sorted paths. A partial scan must not
+    // promote undiscovered cache entries into the live library. Leave the
+    // on-disk snapshot intact until the next complete scan.
+    index_changed |= !cached_by_path.is_empty();
     for track in &mut updated_index {
         track.metadata.normalize();
     }
@@ -192,7 +189,7 @@ pub(super) fn scan_directory_cached(library: &mut MusicLibrary, root: &Path) -> 
         checksum: 0,
         tracks: updated_index,
     };
-    if !root_failed && (index_changed || report.added != 0 || report.updated != 0) {
+    if !incomplete_scan && (index_changed || report.added != 0 || report.updated != 0) {
         let _ = save_index(&index_path, &mut index);
     }
 
@@ -214,14 +211,11 @@ fn allocate_id(next_id: &mut u64) -> Option<u64> {
 }
 
 fn read_index(path: &Path) -> io::Result<Vec<CachedTrack>> {
-    let size = fs::metadata(path)?.len();
-    if size > MAX_INDEX_BYTES {
-        return Err(invalid_data("library index exceeds the size limit"));
-    }
-    let bytes = fs::read(path)?;
-    if bytes.len() as u64 > MAX_INDEX_BYTES {
-        return Err(invalid_data("library index exceeds the size limit"));
-    }
+    let bytes = crate::local_file::read_limited(
+        path,
+        MAX_INDEX_BYTES,
+        "library index exceeds the size limit",
+    )?;
 
     let index: LibraryIndex = serde_json::from_slice(&bytes)
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
@@ -258,22 +252,7 @@ fn save_index(path: &Path, index: &mut LibraryIndex) -> io::Result<()> {
         return Err(invalid_data("library index exceeds the size limit"));
     }
 
-    let parent = path
-        .parent()
-        .ok_or_else(|| invalid_data("library index has no parent directory"))?;
-    fs::create_dir_all(parent)?;
-    let temporary = path.with_file_name(format!("library-index-{}.tmp", std::process::id()));
-    let result = (|| {
-        let mut file = File::create(&temporary)?;
-        file.write_all(&bytes)?;
-        file.sync_all()?;
-        fs::rename(&temporary, path)
-    })();
-
-    if result.is_err() {
-        let _ = fs::remove_file(&temporary);
-    }
-    result
+    crate::local_file::save_atomically(path, &bytes)
 }
 
 fn tracks_checksum(tracks: &[CachedTrack]) -> io::Result<u64> {
@@ -346,6 +325,18 @@ mod tests {
         bytes.extend_from_slice(&data_len.to_le_bytes());
         bytes.extend_from_slice(&samples);
         fs::write(path, bytes).expect("write test WAV file");
+    }
+
+    #[test]
+    fn failed_root_keeps_existing_tracks_and_does_not_create_storage() {
+        let dir = TestDirectory::new();
+        let mut library = MusicLibrary::new();
+        let id = library.add_track("keep.wav", AudioMetadata::default());
+        let missing = dir.path().join("missing");
+        let report = library.scan_directory_cached(&missing);
+        assert!(!report.issues.is_empty());
+        assert!(library.get(id).is_some());
+        assert!(!missing.exists());
     }
 
     #[test]

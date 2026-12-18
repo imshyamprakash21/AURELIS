@@ -93,7 +93,7 @@ pub fn scan_directory(root: impl AsRef<Path>) -> DiscoveryResult {
                 Err(error) => result.issues.push(issue(&directory, error)),
             }
         }
-        entries.sort_by_key(|entry| entry.file_name());
+        entries.sort_by_cached_key(|entry| entry.file_name());
 
         for entry in entries {
             let path = entry.path();

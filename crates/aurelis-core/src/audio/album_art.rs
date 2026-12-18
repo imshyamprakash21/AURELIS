@@ -139,8 +139,8 @@ pub fn extract_album_art<P: AsRef<Path>>(path: P) -> Result<Option<AlbumArt>, Bo
     Ok(artwork)
 }
 
-pub(crate) fn read_artwork_file(path: &Path) -> Option<AlbumArt> {
-    let data = fs::read(path).ok()?;
+pub(crate) fn read_artwork_file(path: &Path, limit: u64) -> Option<AlbumArt> {
+    let data = crate::local_file::read_limited(path, limit, "artwork exceeds the size limit").ok()?;
     AlbumArt::from_bytes(
         data,
         ArtworkSource::FileSystem {

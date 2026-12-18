@@ -1,8 +1,8 @@
 use std::{
     error::Error,
-    fmt, fs,
-    io::{self, Read},
+    fmt, io,
     path::{Path, PathBuf},
+    sync::Arc,
     time::Duration,
 };
 
@@ -25,8 +25,11 @@ impl Lyrics {
     /// readable.
     pub fn parse_lrc(contents: &str) -> Self {
         let mut lines = Vec::new();
-
-        for line in contents.lines() {
+        // The desktop lays out timed rows each frame. Bound the expanded
+        // view as well as the source file and preserve unusual files as text.
+        let mut remaining = MAX_LYRICS_FILE_BYTES as usize;
+        let input = contents.strip_prefix('\u{feff}').unwrap_or(contents);
+        for line in input.lines() {
             let mut remainder = line;
             let mut timestamps = Vec::new();
             let mut malformed = false;
@@ -46,8 +49,19 @@ impl Lyrics {
             }
 
             if !malformed && !timestamps.is_empty() {
+                let cost = remainder.len().max(1).saturating_mul(timestamps.len());
+                if cost > remaining || lines.len().saturating_add(timestamps.len()) > 16_384 {
+                    return Self::Plain {
+                        text: contents.to_owned(),
+                    };
+                }
+                remaining -= cost;
                 let (text, segments) = parse_timed_segments(remainder)
                     .unwrap_or_else(|| (remainder.to_owned(), Vec::new()));
+                // LRC allows many timestamps for one refrain. Share both the
+                // line and enhanced segments across occurrences and cache hits.
+                let text: Arc<str> = text.into();
+                let segments: Arc<[SyncedLyricSegment]> = segments.into();
                 for timestamp in timestamps {
                     lines.push(SyncedLyricLine {
                         timestamp,
@@ -97,8 +111,8 @@ impl Lyrics {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SyncedLyricLine {
     timestamp: Duration,
-    text: String,
-    segments: Vec<SyncedLyricSegment>,
+    text: Arc<str>,
+    segments: Arc<[SyncedLyricSegment]>,
 }
 
 impl SyncedLyricLine {
@@ -169,26 +183,12 @@ fn read_lyrics_file(path: &Path) -> io::Result<String> {
 }
 
 fn read_lyrics_file_with_limit(path: &Path, maximum_bytes: u64) -> io::Result<String> {
-    let file = fs::File::open(path)?;
-    if file.metadata()?.len() > maximum_bytes {
-        return Err(lyrics_size_error());
-    }
-
-    let mut contents = String::new();
-    file.take(maximum_bytes.saturating_add(1))
-        .read_to_string(&mut contents)?;
-    if contents.len() as u64 > maximum_bytes {
-        return Err(lyrics_size_error());
-    }
-
-    Ok(contents)
-}
-
-fn lyrics_size_error() -> io::Error {
-    io::Error::new(
-        io::ErrorKind::InvalidData,
+    let bytes = crate::local_file::read_limited(
+        path,
+        maximum_bytes,
         "lyrics sidecar exceeds the size limit",
-    )
+    )?;
+    String::from_utf8(bytes).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
 }
 
 fn parse_timestamp(tag: &str) -> Option<Duration> {
@@ -338,6 +338,22 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn excessive_expansion_keeps_the_original_as_plain_text() {
+        let input = format!("{}{}", "[00:01]".repeat(1025), "a".repeat(4096));
+        assert_eq!(Lyrics::parse_lrc(&input).plain_text(), Some(input.as_str()));
+    }
+
+    #[test]
+    fn repeated_enhanced_lyrics_share_text_and_segments_after_a_utf8_bom() {
+        let lyrics = Lyrics::parse_lrc("\u{feff}[00:01][00:07]<00:01>音楽");
+        let lines = lyrics.synced_lines().unwrap();
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0].text(), "音楽");
+        assert!(Arc::ptr_eq(&lines[0].text, &lines[1].text));
+        assert!(Arc::ptr_eq(&lines[0].segments, &lines[1].segments));
     }
 
     fn track(path: &Path) -> Track {

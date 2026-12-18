@@ -1,5 +1,7 @@
+#[cfg(windows)]
+use std::io::IsTerminal;
 use std::{
-    io::{self, BufRead, IsTerminal},
+    io::{self, BufRead},
     sync::mpsc,
     thread,
 };
@@ -109,6 +111,13 @@ fn read_windows_console_keys(command_tx: mpsc::Sender<String>) {
 #[cfg(test)]
 mod tests {
     use super::normalize_control_line;
+
+    #[test]
+    fn details_shortcut_is_distinct_from_stop() {
+        assert_eq!(normalize_control_line("D").as_deref(), Some("d"));
+        assert_eq!(normalize_control_line("status").as_deref(), Some("status"));
+        assert_eq!(normalize_control_line("S").as_deref(), Some("s"));
+    }
 
     #[test]
     fn ignores_empty_control_lines() {

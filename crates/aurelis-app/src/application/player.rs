@@ -58,7 +58,7 @@ pub(crate) fn run_playback_controls<T: PlaybackControlTarget>(
 
     start_control_reader(command_tx)?;
 
-    let mut observed_track_id = engine.current_track_id();
+    let mut observed = (engine.current_track_id(), engine.playback_generation());
 
     let mut last_position_second = None;
 
@@ -134,6 +134,12 @@ pub(crate) fn run_playback_controls<T: PlaybackControlTarget>(
                                 finish_position_line(position_line_width)?;
 
                                 print_event("Queue cleared. Current playback continues.");
+                                if let Some(library) = library
+                                    && let Some(snapshot) = engine.playback_snapshot(Some(library))
+                                {
+                                    print_queue(library, &snapshot);
+                                    print_queue_position(library, &snapshot);
+                                }
 
                                 position_line_width = 0;
 
@@ -161,8 +167,6 @@ pub(crate) fn run_playback_controls<T: PlaybackControlTarget>(
                             match engine.next_track(library) {
                                 Ok(Some(track_id)) => {
                                     print_event(format!("Next track → {track_id:?}"));
-
-                                    observed_track_id = Some(track_id);
 
                                     position_line_width = 0;
 
@@ -199,8 +203,6 @@ pub(crate) fn run_playback_controls<T: PlaybackControlTarget>(
                             match engine.previous_track(library) {
                                 Ok(Some(track_id)) => {
                                     print_event(format!("Previous track → {track_id:?}"));
-
-                                    observed_track_id = Some(track_id);
 
                                     position_line_width = 0;
 
@@ -283,7 +285,7 @@ pub(crate) fn run_playback_controls<T: PlaybackControlTarget>(
                          * STATUS
                          * --------------------
                          */
-                        "status" | "show" => {
+                        "d" | "status" | "show" => {
                             finish_position_line(position_line_width)?;
 
                             if let Some(library) = library {
@@ -297,8 +299,10 @@ pub(crate) fn run_playback_controls<T: PlaybackControlTarget>(
                                 } else {
                                     print_event("Track details are unavailable.");
                                 }
+                            } else if let Some(metadata) = engine.direct_metadata() {
+                                crate::presentation::metadata::print_metadata(metadata);
                             } else {
-                                print_event("Technical details are available in library playback.");
+                                print_event("Track details are unavailable.");
                             }
 
                             position_line_width = 0;
@@ -349,10 +353,10 @@ pub(crate) fn run_playback_controls<T: PlaybackControlTarget>(
 
                             if engine.queue_enabled() {
                                 print_event(
-                                    "Unknown command. Use ←, →, p, r, n, b, c, status, s, or q.",
+                                    "Unknown command. Use ←, →, p, r, n, b, c, d, s, or q.",
                                 );
                             } else {
-                                print_event("Unknown command. Use ←, →, p, r, s, or q.");
+                                print_event("Unknown command. Use ←, →, p, r, d, s, or q.");
                             }
 
                             position_line_width = 0;
@@ -426,9 +430,8 @@ pub(crate) fn run_playback_controls<T: PlaybackControlTarget>(
          * ====================================================
          */
 
-        let current_track_id = engine.current_track_id();
-
-        if current_track_id != observed_track_id {
+        let current = (engine.current_track_id(), engine.playback_generation());
+        if current != observed {
             finish_position_line(position_line_width)?;
 
             if let Some(library) = library
@@ -460,7 +463,7 @@ pub(crate) fn run_playback_controls<T: PlaybackControlTarget>(
                 println!();
             }
 
-            observed_track_id = current_track_id;
+            observed = current;
 
             position_line_width = 0;
 
@@ -665,7 +668,7 @@ pub(crate) fn run_direct_playback(first: String) {
             return;
         }
     };
-    let metadata = engine.metadata().clone();
+    let metadata = engine.metadata();
 
     let output = engine.output_spec();
 

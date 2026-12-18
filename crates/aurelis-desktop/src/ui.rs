@@ -146,7 +146,7 @@ enum QueueAction {
     ClearUpcoming,
     Move { from: usize, to: usize },
     Remove(usize),
-    Play(TrackId),
+    Play(usize),
 }
 
 enum PlaylistListAction {
@@ -1946,7 +1946,14 @@ impl AurelisDesktop {
                 }
                 Err(error) => self.show_message(error, MessageTone::Error),
             },
-            QueueAction::Play(track_id) => self.play_selected_track(track_id),
+            QueueAction::Play(index) => match self.application.play_queue_entry(index) {
+                Ok(id) => {
+                    if let Some(track) = self.application.track(id) {
+                        self.show_message(format!("Playing {}", track.title), MessageTone::Success);
+                    }
+                }
+                Err(error) => self.show_message(error, MessageTone::Error),
+            },
         }
     }
 
@@ -2220,7 +2227,7 @@ impl AurelisDesktop {
                                                     }
                                                     if ui.button("PLAY").clicked() {
                                                         queue_action =
-                                                            Some(QueueAction::Play(*queued_id));
+                                                            Some(QueueAction::Play(index));
                                                     }
                                                     if ui
                                                         .add_enabled(

@@ -2,10 +2,54 @@ use super::{covers, field};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
-    fs, io,
+    fs,
+    io::{self, Read, Write},
     path::Path,
     time::{SystemTime, UNIX_EPOCH},
 };
+
+// Settings and one song should remain small, even with a long cover URL.
+const MAX_JSON_BYTES: u64 = 64 * 1024;
+
+pub(super) fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Option<T> {
+    if !fs::symlink_metadata(path).ok()?.is_file() {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    fs::File::open(path)
+        .ok()?
+        .take(MAX_JSON_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() as u64 > MAX_JSON_BYTES {
+        return None;
+    }
+    serde_json::from_slice(&bytes).ok()
+}
+
+pub(super) fn save_json(path: &Path, data: &impl Serialize) -> io::Result<()> {
+    let bytes = serde_json::to_vec(data)?;
+    if bytes.len() as u64 > MAX_JSON_BYTES {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    let temporary = path.with_extension(format!("{}.tmp", std::process::id()));
+    let mut options = fs::File::options();
+    options.create_new(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    // A failed exclusive open must never remove another writer's file.
+    let mut file = options.open(&temporary)?;
+    let result = file.write_all(&bytes).and_then(|()| file.sync_all());
+    drop(file);
+    let result = result.and_then(|()| fs::rename(&temporary, path));
+    if result.is_err() {
+        let _ = fs::remove_file(&temporary);
+    }
+    result
+}
 
 pub(super) fn now() -> u64 {
     SystemTime::now()
@@ -27,23 +71,22 @@ pub(super) struct Recent {
 
 impl Recent {
     pub fn load(path: &Path, id: &str) -> Option<Self> {
-        let mut song: Self = serde_json::from_slice(&fs::read(path).ok()?).ok()?;
+        let mut song: Self = read_json(path)?;
         if song.application_id != id || song.played_at == 0 || song.title.trim().is_empty() {
             return None;
         }
+        song.title = field(&song.title);
+        if song.title.trim().is_empty() {
+            return None;
+        }
+        song.artist = song.artist.as_deref().map(field);
+        song.album = song.album.and_then(|album| album.normalized());
         song.cover_url = song.cover_url.as_deref().and_then(covers::artwork_url);
         Some(song)
     }
 
     pub fn save(&self, path: &Path) -> io::Result<()> {
-        let bytes = serde_json::to_vec(self)?;
-        let temporary = path.with_extension(format!("{}.tmp", std::process::id()));
-        if let Err(error) = fs::write(&temporary, bytes).and_then(|()| fs::rename(&temporary, path))
-        {
-            let _ = fs::remove_file(temporary);
-            return Err(error);
-        }
-        Ok(())
+        save_json(path, self)
     }
 
     pub fn attach_cover(&self, activity: &mut Value) -> bool {
@@ -121,6 +164,22 @@ mod tests {
         }
         let (paused, _) = track.inactive(true, track.played_at + 90);
         assert_eq!(paused["state"], "Taylor Swift · Paused 1m ago");
+    }
+
+    #[test]
+    fn oversized_settings_are_ignored_and_save_collisions_leave_files_intact() {
+        let path = std::env::temp_dir().join(format!("aurelis-limit-{}.json", std::process::id()));
+        let temp = path.with_extension(format!("{}.tmp", std::process::id()));
+        let data = json!({"title": "x".repeat(MAX_JSON_BYTES as usize)});
+        fs::write(&path, data.to_string()).unwrap();
+        assert!(read_json::<Value>(&path).is_none());
+        fs::write(&temp, b"keep").unwrap();
+        let error = example().save(&path).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(&temp).unwrap(), b"keep");
+        assert_eq!(fs::read_to_string(&path).unwrap(), data.to_string());
+        fs::remove_file(temp).unwrap();
+        fs::remove_file(path).unwrap();
     }
 
     #[test]

@@ -1,5 +1,6 @@
 pub mod audio;
 pub mod library;
+mod local_file;
 
 pub use library::{MusicLibrary, Track, TrackId};
 

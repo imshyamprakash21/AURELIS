@@ -1,6 +1,5 @@
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
-    fs,
     io::ErrorKind,
     path::{Path, PathBuf},
     sync::{
@@ -231,15 +230,16 @@ pub struct DesktopApplication {
     folders: Vec<FolderSummary>,
     player: PlayerController,
     artwork_cache: Arc<Mutex<ArtworkCache>>,
-    artwork_result_rx: Option<Receiver<Result<Option<Arc<Artwork>>, String>>>,
+    artwork_result_rx: Option<Receiver<Result<Option<ArtworkView>, String>>>,
     artwork_loading_track: Option<TrackId>,
     lyrics_cache: HashMap<TrackId, Option<Lyrics>>,
     lyrics_result_rx: Option<Receiver<Result<Option<Lyrics>, String>>>,
     lyrics_loading_track: Option<TrackId>,
     library_root: Option<PathBuf>,
-    scan_result_rx: Option<Receiver<ScanResult>>,
+    scan_result_rx: Option<Receiver<Result<ScanResult, String>>>,
     playlists: PlaylistCollection,
     playlist_path: Option<PathBuf>,
+    playlists_edited_during_scan: bool,
     playlist_error: Option<String>,
     listening_history: ListeningHistory,
     listening_analytics: ListeningAnalytics,
@@ -282,6 +282,7 @@ impl DesktopApplication {
             scan_result_rx: None,
             playlists: PlaylistCollection::new(),
             playlist_path: None,
+            playlists_edited_during_scan: false,
             playlist_error: None,
             listening_history: ListeningHistory::default(),
             listening_analytics: ListeningAnalytics::default(),
@@ -533,6 +534,20 @@ impl DesktopApplication {
             .spawn(move || {
                 let mut library = MusicLibrary::new();
                 let report = library.scan_directory_cached(&worker_root);
+                // A failed root is not a successful scan of an empty library.
+                // Keep the active controller and avoid reading any stores under it.
+                for issue in &report.issues {
+                    if let aurelis_core::library::ScanIssue::Discovery(issue) = issue
+                        && issue.path == worker_root
+                    {
+                        let _ = result_tx.send(Err(format!(
+                            "Could not scan {}: {}",
+                            worker_root.display(),
+                            issue.message
+                        )));
+                        return;
+                    }
+                }
                 let summary = LibraryScanSummary {
                     discovered: report.discovered,
                     added: report.added,
@@ -548,7 +563,7 @@ impl DesktopApplication {
                     .join("listening-history.json");
                 let (listening_history, listening_history_error) =
                     load_listening_history(&listening_history_path);
-                let _ = result_tx.send(ScanResult {
+                let _ = result_tx.send(Ok(ScanResult {
                     root: worker_root,
                     library,
                     summary,
@@ -557,10 +572,11 @@ impl DesktopApplication {
                     playlist_error,
                     listening_history,
                     listening_history_error,
-                });
+                }));
             })
             .map_err(|error| format!("Could not start the library scan: {error}"))?;
 
+        self.playlists_edited_during_scan = false;
         self.scan_result_rx = Some(result_rx);
         Ok(())
     }
@@ -576,6 +592,10 @@ impl DesktopApplication {
             }
         };
         self.scan_result_rx = None;
+        let received = match received {
+            Ok(scan) => scan,
+            Err(error) => return Some(Err(error)),
+        };
 
         let volume = self.player.volume();
         if let Err(error) = self.player.shutdown() {
@@ -595,8 +615,11 @@ impl DesktopApplication {
         self.folders = received.summaries.folders;
         self.library_root = Some(received.root.clone());
         self.playlist_path = Some(received.root.join(".aurelis_cache").join("playlists.json"));
-        self.playlists = received.playlists;
-        self.playlist_error = received.playlist_error;
+        // The scan worker may have read the old file just before an edit.
+        if !same_library_root || !self.playlists_edited_during_scan {
+            self.playlists = received.playlists;
+            self.playlist_error = received.playlist_error;
+        }
         if !same_library_root {
             self.listening_history = received.listening_history;
             self.listening_analytics = self.listening_history.analytics(8, 5);
@@ -738,19 +761,11 @@ impl DesktopApplication {
 
         let mut updated = self.playlists.clone();
         let result = update(&mut updated).map_err(|error| error.to_string())?;
-        let parent = path
-            .parent()
-            .ok_or_else(|| "The playlist storage location is invalid.".to_owned())?;
-        fs::create_dir_all(parent).map_err(|error| {
-            format!(
-                "Could not create playlist storage at {}: {error}",
-                parent.display()
-            )
-        })?;
         updated
             .save_to_path(&path)
             .map_err(|error| format!("Could not save playlists: {error}"))?;
         self.playlists = updated;
+        self.playlists_edited_during_scan = self.is_scanning();
         Ok(result)
     }
 
@@ -808,6 +823,17 @@ impl DesktopApplication {
             .map_err(|error| error.to_string())?;
         self.record_new_playback_session();
         Ok(())
+    }
+
+    /// Play the exact queue row, even when its track occurs more than once.
+    pub fn play_queue_entry(&mut self, index: usize) -> Result<TrackId, String> {
+        let id = self
+            .player
+            .start_queued_track(&self.library, index)
+            .map_err(|error| error.to_string())?
+            .ok_or_else(|| "The selected queue entry is no longer available.".to_owned())?;
+        self.record_new_playback_session();
+        Ok(id)
     }
 
     pub fn enqueue_track(&mut self, track_id: TrackId) -> Result<(), String> {
@@ -929,7 +955,9 @@ impl DesktopApplication {
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .get_for_track(&track);
-                let _ = result_tx.send(Ok(artwork));
+                // Materialize the encoded bytes here, off the UI thread.
+                let view = artwork.as_deref().map(ArtworkView::from);
+                let _ = result_tx.send(Ok(view));
             })
             .map_err(|error| format!("Could not start artwork lookup: {error}"))?;
 
@@ -954,10 +982,7 @@ impl DesktopApplication {
         };
         self.artwork_result_rx = None;
         self.artwork_loading_track = None;
-        Some((
-            track_id,
-            result.map(|artwork| artwork.map(|artwork| ArtworkView::from(artwork.as_ref()))),
-        ))
+        Some((track_id, result))
     }
 
     pub fn lyrics_loading_track(&self) -> Option<TrackId> {
@@ -1317,6 +1342,54 @@ mod tests {
         assert_eq!(application.tracks()[0].codec, "PCM");
         assert_eq!(application.library_root(), Some(directory.path()));
         assert!(!application.is_scanning());
+    }
+
+    #[test]
+    fn same_folder_scan_cannot_undo_a_newer_playlist_edit() {
+        let directory = TemporaryDirectory::new();
+        let mut app = DesktopApplication::new();
+        app.begin_scan(directory.path()).unwrap();
+        wait_for_scan(&mut app);
+        let id = app.create_playlist("Before").unwrap();
+        app.begin_scan(directory.path()).unwrap();
+
+        // Delay applying the scan so the edit is guaranteed to be newer.
+        let rx = app.scan_result_rx.take().unwrap();
+        let scan = rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        app.scan_result_rx = Some(rx);
+        app.rename_playlist(id, "After").unwrap();
+        assert!(tx.send(scan).is_ok());
+        wait_for_scan(&mut app);
+        assert_eq!(app.playlist(id).unwrap().name, "After");
+    }
+
+    #[test]
+    fn failed_scan_preserves_the_loaded_library_and_queue() {
+        let directory = TemporaryDirectory::new();
+        write_test_wav(&directory.path().join("Keep.wav"));
+        let mut app = DesktopApplication::new();
+        app.begin_scan(directory.path()).unwrap();
+        wait_for_scan(&mut app);
+        let id = app.tracks()[0].id;
+        app.enqueue_track(id).unwrap();
+
+        let missing = directory.path().join("missing");
+        app.begin_scan(&missing).unwrap();
+        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            if let Some(result) = app.poll_library_scan() {
+                assert!(result.unwrap_err().contains("missing"));
+                break;
+            }
+            assert!(Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        assert!(!app.is_scanning());
+        assert_eq!(app.library_root(), Some(directory.path()));
+        assert_eq!(app.track(id).unwrap().title, "Keep");
+        assert_eq!(app.playback().queue_track_ids, [id]);
+        assert!(!missing.exists());
     }
 
     #[test]

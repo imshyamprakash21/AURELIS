@@ -28,6 +28,10 @@ impl Album {
         (!words(&artist).is_empty() && !words(&title).is_empty()).then_some(Self { artist, title })
     }
 
+    pub(super) fn normalized(&self) -> Option<Self> {
+        Self::new(Some(&self.artist), Some(&self.title))
+    }
+
     fn search(&self) -> Option<String> {
         let term = format!("{} {}", words(&self.artist), words(&self.title));
         let url = Url::parse_with_params(
@@ -68,6 +72,9 @@ impl Album {
 }
 
 pub(super) fn artwork_url(value: &str) -> Option<String> {
+    if value.len() > 2048 {
+        return None;
+    }
     let url = Url::parse(value).ok()?;
     (url.scheme() == "https"
         && url.host_str()?.ends_with(".mzstatic.com")

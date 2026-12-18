@@ -1,9 +1,7 @@
 use std::{
     collections::{HashMap, VecDeque},
-    fs::{self, OpenOptions},
-    io::{self, Write},
+    io,
     path::{Path, PathBuf},
-    sync::atomic::{AtomicU64, Ordering},
 };
 
 use serde::{Deserialize, Serialize};
@@ -13,8 +11,6 @@ const MAX_HISTORY_ENTRIES: usize = 4_096;
 const MAX_HISTORY_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_PATH_BYTES: usize = 4_096;
 const MAX_TEXT_BYTES: usize = 1_024;
-
-static NEXT_TEMP_FILE: AtomicU64 = AtomicU64::new(0);
 
 /// One real playback start, identified by its local track path.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -106,9 +102,9 @@ pub struct ListeningHistory {
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct StoredHistory {
+struct StoredHistory<T = VecDeque<ListeningPlay>> {
     version: u32,
-    entries: VecDeque<ListeningPlay>,
+    entries: T,
 }
 
 impl ListeningHistory {
@@ -263,14 +259,11 @@ impl ListeningHistory {
     /// Read a bounded JSON history file.
     pub fn load_from_path(path: impl AsRef<Path>) -> io::Result<Self> {
         let path = path.as_ref();
-        let size = fs::metadata(path)?.len();
-        if size > MAX_HISTORY_BYTES {
-            return Err(invalid_data("listening history exceeds the size limit"));
-        }
-        let bytes = fs::read(path)?;
-        if bytes.len() as u64 > MAX_HISTORY_BYTES {
-            return Err(invalid_data("listening history exceeds the size limit"));
-        }
+        let bytes = crate::local_file::read_limited(
+            path,
+            MAX_HISTORY_BYTES,
+            "listening history exceeds the size limit",
+        )?;
 
         let stored: StoredHistory = serde_json::from_slice(&bytes)
             .map_err(|error| invalid_data(&format!("invalid listening history: {error}")))?;
@@ -299,7 +292,7 @@ impl ListeningHistory {
 
         let stored = StoredHistory {
             version: HISTORY_VERSION,
-            entries: self.entries.clone(),
+            entries: &self.entries,
         };
         let bytes = serde_json::to_vec(&stored).map_err(|error| {
             invalid_data(&format!("could not encode listening history: {error}"))
@@ -308,7 +301,7 @@ impl ListeningHistory {
             return Err(invalid_data("listening history exceeds the size limit"));
         }
 
-        save_atomically(path.as_ref(), &bytes)
+        crate::local_file::save_atomically(path.as_ref(), &bytes)
     }
 }
 
@@ -336,38 +329,6 @@ fn validate_play(play: &ListeningPlay) -> io::Result<()> {
         ));
     }
     Ok(())
-}
-
-fn save_atomically(path: &Path, contents: &[u8]) -> io::Result<()> {
-    let parent = path
-        .parent()
-        .ok_or_else(|| invalid_data("listening history has no parent directory"))?;
-    fs::create_dir_all(parent)?;
-
-    let (temporary, mut file) = loop {
-        let sequence = NEXT_TEMP_FILE.fetch_add(1, Ordering::Relaxed);
-        let temporary = parent.join(format!(
-            ".aurelis-listening-history-{}-{sequence}.tmp",
-            std::process::id()
-        ));
-        match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temporary)
-        {
-            Ok(file) => break (temporary, file),
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
-            Err(error) => return Err(error),
-        }
-    };
-    let write_result = file.write_all(contents).and_then(|()| file.sync_all());
-    drop(file);
-    let result = write_result.and_then(|()| fs::rename(&temporary, path));
-
-    if result.is_err() {
-        let _ = fs::remove_file(&temporary);
-    }
-    result
 }
 
 fn invalid_data(message: &str) -> io::Error {

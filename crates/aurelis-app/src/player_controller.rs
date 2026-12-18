@@ -117,6 +117,14 @@ pub(crate) trait PlaybackControlTarget {
         None
     }
 
+    fn playback_generation(&self) -> u64 {
+        0
+    }
+
+    fn direct_metadata(&self) -> Option<&aurelis_core::audio::AudioMetadata> {
+        None
+    }
+
     fn playback_snapshot(&self, _library: Option<&MusicLibrary>) -> Option<PlaybackSnapshot> {
         None
     }
@@ -139,6 +147,10 @@ pub(crate) trait PlaybackControlTarget {
 }
 
 impl PlaybackControlTarget for PlaybackEngine {
+    fn direct_metadata(&self) -> Option<&aurelis_core::audio::AudioMetadata> {
+        Some(self.metadata())
+    }
+
     fn play(&mut self) -> AppResult<()> {
         PlaybackEngine::play(self)
     }
@@ -557,7 +569,7 @@ impl PlayerController {
         Ok(())
     }
 
-    fn start_queued_track(
+    pub(crate) fn start_queued_track(
         &mut self,
         library: &MusicLibrary,
         index: usize,
@@ -702,6 +714,10 @@ impl PlaybackControlTarget for PlayerController {
 
     fn current_track_id(&self) -> Option<TrackId> {
         self.session.current_track_id
+    }
+
+    fn playback_generation(&self) -> u64 {
+        self.session_generation()
     }
 
     fn playback_snapshot(&self, library: Option<&MusicLibrary>) -> Option<PlaybackSnapshot> {
@@ -1024,6 +1040,24 @@ mod tests {
         assert_eq!(middle.current_index(), Some(1));
         assert_eq!(middle.previous_track_id(), Some(first));
         assert_eq!(middle.next_track_id(), Some(third));
+    }
+
+    #[test]
+    fn playing_a_duplicate_queue_row_keeps_its_exact_index_and_neighbors() {
+        let (library, a, b, c) = test_library();
+        let factory = FakeFactory::default();
+        let mut player = controller(&factory);
+        player.play_track(&library, a).unwrap();
+        player.enqueue_tracks(&library, [b, a, c]).unwrap();
+        assert_eq!(player.start_queued_track(&library, 2).unwrap(), Some(a));
+        assert_eq!(player.playback_generation(), 2);
+        let queue = player.queue_snapshot();
+        assert_eq!(queue.current_index(), Some(2));
+        assert_eq!(queue.previous_track_id(), Some(b));
+        assert_eq!(queue.next_track_id(), Some(c));
+        assert_eq!(player.start_queued_track(&library, 4).unwrap(), None);
+        assert_eq!(player.queue_snapshot(), queue);
+        assert_eq!(factory.sessions().len(), 2);
     }
 
     #[test]

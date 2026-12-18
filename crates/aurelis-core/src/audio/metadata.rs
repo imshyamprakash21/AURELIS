@@ -38,8 +38,9 @@ pub struct AudioMetadata {
 }
 
 impl AudioMetadata {
-    /// Trim harmless boundary whitespace and NUL padding from imported text.
+    /// Strip control characters and trim imported display tags.
     pub(crate) fn normalize(&mut self) {
+        self.codec.retain(|ch| !ch.is_control());
         normalize_optional_text(&mut self.title);
         normalize_optional_text(&mut self.artist);
         normalize_optional_text(&mut self.album);
@@ -161,11 +162,13 @@ fn duration_from_frames(frames: u64, sample_rate: u32) -> Option<Duration> {
 }
 
 fn normalize_optional_text(value: &mut Option<String>) {
-    let Some(text) = value.take() else {
+    let Some(mut text) = value.take() else {
         return;
     };
-    let normalized =
-        text.trim_matches(|character: char| character == '\0' || character.is_whitespace());
+    // Tags are also printed by the CLI. Keep them on one line and strip
+    // terminal control characters, including embedded NULs and escapes.
+    text.retain(|ch| !ch.is_control());
+    let normalized = text.trim();
     if normalized.is_empty() {
         return;
     }
@@ -343,6 +346,18 @@ mod tests {
 
         assert_eq!(metadata.album, None);
         assert_eq!(metadata.year, None);
+    }
+
+    #[test]
+    fn normalize_removes_embedded_controls_from_display_fields() {
+        let mut metadata = AudioMetadata {
+            title: Some("A\u{1b}B\nC\0D".to_owned()),
+            codec: "F\rLAC".to_owned(),
+            ..AudioMetadata::default()
+        };
+        metadata.normalize();
+        assert_eq!(metadata.title.as_deref(), Some("ABCD"));
+        assert_eq!(metadata.codec, "FLAC");
     }
 
     #[test]

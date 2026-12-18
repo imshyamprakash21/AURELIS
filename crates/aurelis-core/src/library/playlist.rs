@@ -1,12 +1,15 @@
 use std::{
     error::Error,
-    fmt, fs, io,
+    fmt, io,
     path::{Path, PathBuf},
 };
 
 use serde::{Deserialize, Serialize};
 
 use super::{MusicLibrary, Track, TrackId};
+
+const MAX_PLAYLIST_BYTES: u64 = 64 * 1024 * 1024;
+const SIZE_ERROR: &str = "playlist collection exceeds the size limit";
 
 /// An opaque ID assigned by a [`PlaylistCollection`].
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
@@ -208,7 +211,10 @@ impl PlaylistCollection {
     pub fn save_to_path(&self, path: impl AsRef<Path>) -> Result<(), PlaylistError> {
         let path = path.as_ref();
         let contents = serde_json::to_vec_pretty(self).map_err(PlaylistError::Serialization)?;
-        fs::write(path, contents).map_err(|source| PlaylistError::Io {
+        if contents.len() as u64 > MAX_PLAYLIST_BYTES {
+            return Err(PlaylistError::InvalidData(SIZE_ERROR));
+        }
+        crate::local_file::save_atomically(path, &contents).map_err(|source| PlaylistError::Io {
             path: path.to_path_buf(),
             source,
         })
@@ -217,10 +223,11 @@ impl PlaylistCollection {
     /// Load and validate a JSON playlist collection from `path`.
     pub fn load_from_path(path: impl AsRef<Path>) -> Result<Self, PlaylistError> {
         let path = path.as_ref();
-        let contents = fs::read(path).map_err(|source| PlaylistError::Io {
-            path: path.to_path_buf(),
-            source,
-        })?;
+        let contents = crate::local_file::read_limited(path, MAX_PLAYLIST_BYTES, SIZE_ERROR)
+            .map_err(|source| PlaylistError::Io {
+                path: path.to_path_buf(),
+                source,
+            })?;
         let collection: Self =
             serde_json::from_slice(&contents).map_err(PlaylistError::Serialization)?;
         collection.validate()?;
@@ -473,6 +480,52 @@ mod tests {
         };
         assert_ne!(next, favorites);
         assert_ne!(next, later);
+    }
+
+    #[test]
+    fn bounded_reads_accept_the_limit_and_reject_larger_files() {
+        let directory = TestDirectory::new();
+        let path = directory.path().join("playlists.json");
+        fs::write(&path, b"test").unwrap();
+        let bytes = crate::local_file::read_limited(&path, 4, SIZE_ERROR).unwrap();
+        assert_eq!(bytes, b"test");
+        let error = crate::local_file::read_limited(&path, 3, SIZE_ERROR).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn saving_replaces_the_entry_without_modifying_a_hard_link() {
+        let directory = TestDirectory::new();
+        let path = directory.path().join("playlists.json");
+        let other = directory.path().join("other.json");
+        fs::write(&other, b"unchanged").unwrap();
+        fs::hard_link(&other, &path).unwrap();
+        let collection = PlaylistCollection::new();
+        collection.save_to_path(&path).unwrap();
+        assert_eq!(fs::read(other).unwrap(), b"unchanged");
+        assert_eq!(PlaylistCollection::load_from_path(path).unwrap(), collection);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn refuses_linked_cache_directory_and_linked_playlist_file() {
+        use std::os::unix::fs::symlink;
+        let directory = TestDirectory::new();
+        let target = directory.path().join("outside");
+        let cache = directory.path().join(".aurelis_cache");
+        fs::create_dir(&target).unwrap();
+        symlink(&target, &cache).unwrap();
+        let path = cache.join("playlists.json");
+        let collection = PlaylistCollection::new();
+        assert!(collection.save_to_path(&path).is_err());
+        assert!(!path.exists());
+        fs::remove_file(&cache).unwrap();
+        fs::create_dir(&cache).unwrap();
+        let other = target.join("original.json");
+        collection.save_to_path(&other).unwrap();
+        symlink(&other, &path).unwrap();
+        assert!(PlaylistCollection::load_from_path(&path).is_err());
+        assert!(collection.save_to_path(&path).is_err());
     }
 
     #[test]

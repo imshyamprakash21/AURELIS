@@ -51,29 +51,33 @@ fn valid_id(id: &str) -> bool {
         && id.parse::<u64>().is_ok()
 }
 
+fn sharing_id(config: &Value) -> Option<&str> {
+    let id = config["application_id"].as_str()?;
+    (config["enabled"] == true && valid_id(id)).then_some(id)
+}
+
 impl Discord {
     pub(crate) fn new() -> Self {
         let config: Value = config_file()
-            .and_then(fs::read)
             .ok()
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .and_then(|path| recent::read_json(&path))
             .unwrap_or_default();
-        let id = config["application_id"]
-            .as_str()
-            .filter(|id| valid_id(id))
+        let saved_id = config["application_id"].as_str().filter(|id| valid_id(id));
+        let id = saved_id
             .or_else(|| option_env!("AURELIS_DISCORD_APP_ID").filter(|id| valid_id(id)))
             .unwrap_or(DEFAULT_APPLICATION_ID)
             .to_owned();
         let mut discord = Self {
             open: false,
-            online_covers: config["online_covers"] == true,
+            online_covers: sharing_id(&config).is_some() && config["online_covers"] == true,
             id,
             worker: None,
             last: None,
             status: OFF,
             error: None,
         };
-        if config["enabled"] == true && valid_id(&discord.id) {
+        // Never transfer an opt-in from damaged settings to a fallback app ID.
+        if sharing_id(&config).is_some() {
             discord.enable();
         }
         discord
@@ -96,11 +100,12 @@ impl Discord {
             self.worker = None;
             self.last = None;
             self.status = OFF;
+            self.online_covers = false;
         }
         let data = json!({"application_id": self.id, "enabled": enabled, "online_covers": self.online_covers});
         let result = config_file().and_then(|path| {
             fs::create_dir_all(path.parent().unwrap())?;
-            fs::write(&path, data.to_string())?;
+            recent::save_json(&path, &data)?;
             if !enabled {
                 match fs::remove_file(path.with_file_name("discord-last.json")) {
                     Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
@@ -478,6 +483,17 @@ fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn restore_requires_explicit_consent_and_a_valid_saved_id() {
+        let id = DEFAULT_APPLICATION_ID;
+        let mut settings = json!({"enabled":true, "application_id":id});
+        assert_eq!(sharing_id(&settings), Some(id));
+        settings["enabled"] = json!(false);
+        assert!(sharing_id(&settings).is_none());
+        assert!(sharing_id(&json!({"enabled":true})).is_none());
+        assert!(sharing_id(&json!({"enabled":true,"application_id":"invalid"})).is_none());
+    }
 
     #[test]
     fn only_accepts_numeric_application_ids() {

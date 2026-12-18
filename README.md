@@ -45,7 +45,7 @@ cargo run -p aurelis-app -- --info "C:\Music\song.flac"
 
 Run `aurelis-app --help` for the complete command list. Library scanning currently recognizes FLAC, MP3, AAC, M4A, OGG, and WAV file extensions. Direct playback uses the file decoders provided by Symphonia.
 
-During playback, left/right arrows seek by five seconds; `p` pauses, `r` resumes, `s` stops, and `q` quits. Library playback also supports `n`/`b` for next/previous track and `c` to clear the remaining queue. The `status` command shows technical details and artwork availability/source during library playback.
+During playback, left/right arrows seek by five seconds; `p` pauses, `r` resumes, `s` stops, and `q` quits. Library playback also supports `n`/`b` for next/previous track and `c` to clear the remaining queue. Press `d` for details, including artwork during library playback. In line-based input, `status` and `show` also work. The Windows console handles one key at a time, so `s` immediately stops playback.
 
 The desktop Now Playing view exposes queue controls to play, reorder, remove, and clear upcoming tracks. Library and search rows can add tracks to the queue; clearing upcoming tracks leaves current playback running.
 
@@ -64,7 +64,7 @@ The desktop player can show **Listening to AURELIS** through [Discord Rich Prese
 
 While playing, AURELIS sends the title (or file stem if the title is missing), tagged artist and album, and timestamps to Discord. When you pause or stop, the live card shows the song, artist, and time since playback, such as **Paused 5m ago** or **Played 3w ago**.
 
-Closing AURELIS clears the live card. With sharing enabled, AURELIS saves the last shared song, time and available cover URL in `discord-last.json` beside its Discord settings. Reopening the player restores the card before you scan your library. Turning off sharing clears the saved song. Discord manages the separate Recent Activity list.
+Closing AURELIS clears the live card. With sharing enabled, AURELIS saves the last shared song, time and available cover URL in `discord-last.json` beside its Discord settings. Reopening the player restores the card before you scan your library. Turning off sharing clears the saved song and switches off online cover lookups. Discord manages the separate Recent Activity list.
 
 For artwork, click **Discord · Sharing** and turn on **Online album covers**. This optional setting sends the tagged album artist (or artist) and album title to Apple's iTunes catalog. AURELIS shares a matching public image URL with Discord and never uploads your local artwork. Missing tags, offline playback or an unmatched album can leave Discord showing its default image.
 
@@ -75,6 +75,8 @@ The preference and public ID are stored in `%APPDATA%\Aurelis\discord.json` on W
 The library index is stored under `.aurelis_cache/library-index.json` inside each scanned music folder. It is rebuilt when missing or invalid and is ignored by Git. AURELIS does not require network access or a database for local playback and scanning.
 
 Desktop playlists are stored per library at `.aurelis_cache/playlists.json`. Playlists keep track paths and order across scans. Tracks that are missing from the current library remain visible in their playlist so they can be removed, and a damaged playlist file is reported without being overwritten.
+
+A failed scan of the selected folder keeps the open library and playback session. An incomplete scan lists only discovered paths and leaves the previous index on disk. Playlist files have a 64 MiB limit. AURELIS expects regular cache files and a real cache directory. Lyrics fall back to plain text if timing expansion exceeds 4 MiB or 16,384 timed rows.
 
 The desktop Universe view maps up to 72 real library tracks as selectable stars and upcoming queue entries as orbiting objects around the AURELIS Core. The Core and queue respond to the actual playback state. Select a track to play it or add it to the queue; select the Core to open Now Playing. Larger libraries are sampled deterministically across their track list, while the full library remains available in Library.
 
