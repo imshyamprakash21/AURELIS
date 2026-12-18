@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { affinity, tracks, type Track } from "./aurelis/library";
+import { affinity, type Track } from "./aurelis/library";
 import { Cover, PlayGlyph } from "./aurelis/Cover";
 import { AurelisMark } from "./aurelis/Logo";
 import { environment, rgba } from "./aurelis/audio";
@@ -36,7 +36,7 @@ const engine = {
       const dir = r(6) * TAU, sp = (.0005 + r(7) * .0012) * (.4 + L.z), x = r(1), y = r(2); out.push({ x, y, z: L.z, size: L.size * (.8 + r(5) * .5), alpha: (L.a[0] + r(4) * (L.a[1] - L.a[0])) * (L.z < .3 ? veil(x, y) : 1), vx: Math.cos(dir) * sp, vy: Math.sin(dir) * sp * .6, tw: r(8) * TAU, ts: .3 + r(9) * 1.2 }); }
     return out; })(),
 };
-try { const saved = JSON.parse(localStorage.getItem(SAVE_KEY) || "{}"); if (typeof saved.rot === "number") engine.rot = saved.rot; if (typeof saved.focusKey === "string") engine.focusKey = saved.focusKey; if (saved.angles) Object.entries(saved.angles as Record<string, number>).forEach(([k, a]) => engine.bodies.set(k, { a, r: -1, b: 0, s: 1, pull: 0, x: 0, y: 0 })); } catch { /* optional */ }
+try { const saved = JSON.parse(import.meta.env.MODE === "native" ? "{}" : localStorage.getItem(SAVE_KEY) || "{}"); if (typeof saved.rot === "number") engine.rot = saved.rot; if (typeof saved.focusKey === "string") engine.focusKey = saved.focusKey; if (saved.angles) Object.entries(saved.angles as Record<string, number>).forEach(([k, a]) => engine.bodies.set(k, { a, r: -1, b: 0, s: 1, pull: 0, x: 0, y: 0 })); } catch { /* optional */ }
 
 // Hover lives in the engine, not React: pointer events set one key; the frame loop eases every body toward it.
 const specCache = new Map<string, SpectralProfile>();
@@ -90,12 +90,14 @@ const setHover = (key: string | null, el?: Element | null) => { document.querySe
 const unHover = (key: string) => { if (engine.hoverKey === key) setHover(null); };
 const initials = (name: string) => name.split(" ").map((p) => p[0]).join("");
 
-function buildSystem(center: Track): Planet[] {
-  const albums = [...new Set(tracks.map((t) => t.album))], artists = [...new Set(tracks.map((t) => t.artist))];
+function buildSystem(center: Track, tracks: Track[]): Planet[] {
+  const albumKey = (t: Track) => t.native ? JSON.stringify([t.artist, t.album]) : t.album;
+  const albums = [...new Set(tracks.filter(t => t.album !== "Unknown album").map(albumKey))];
+  const artists = [...new Set(tracks.map(t => t.artist).filter(name => name !== "Unknown artist"))];
   const group = (members: Track[], bonus: number) => Math.min(.95, Math.max(...members.filter((m) => m.id !== center.id).map((m) => affinity(center, m)), .15) + bonus);
   const list: Omit<Planet, "ring" | "speed" | "size">[] = [
     ...tracks.filter((t) => t.id !== center.id).map((t) => ({ key: `track:${t.id}`, kind: "track" as Kind, title: t.title, sub: t.artist, track: t, members: [t], strength: affinity(center, t) })),
-    ...albums.map((album) => { const members = tracks.filter((t) => t.album === album); return { key: `album:${album}`, kind: "album" as Kind, title: album, sub: `${members[0].artist} · album`, track: members[0], members, strength: group(members, album === center.album ? .18 : 0) }; }),
+    ...albums.map((album) => { const members = tracks.filter((t) => albumKey(t) === album); return { key: `album:${album}`, kind: "album" as Kind, title: members[0].album, sub: `${members[0].artist} · album`, track: members[0], members, strength: group(members, album === albumKey(center) ? .18 : 0) }; }),
     ...artists.map((artist) => { const members = tracks.filter((t) => t.artist === artist); return { key: `artist:${artist}`, kind: "artist" as Kind, title: artist, sub: `${members.length} local recording${members.length > 1 ? "s" : ""}`, track: members[0], members, strength: group(members, artist === center.artist ? .2 : 0) }; }),
   ];
   return list.sort((a, b) => b.strength - a.strength).map((p, i) => {
@@ -121,11 +123,12 @@ function search(query: string, planets: Planet[], center: Track) {
   return hits.sort((a, b) => b.score - a.score).slice(0, 6);
 }
 
-export default function Universe({ track, playing, onPlay, onOpen }: { track: Track; playing: boolean; onPlay: (t: Track) => void; onOpen: (t: Track) => void }) {
-  const planets = useMemo(() => buildSystem(track), [track]);
+export default function Universe({ status, track, tracks, playing, onPlay, onOpen, onQuery, total }: { status?: string; tracks: Track[]; onQuery?: (q: string) => void; total?: number; track: Track; playing: boolean; onPlay: (t: Track) => void; onOpen: (t: Track) => void }) {
+  const planets = useMemo(() => buildSystem(track, tracks), [track, tracks]);
   const [focusKey, setFocusKey] = useState<string | null>(() => engine.focusKey);
   const [query, setQuery] = useState("");
   const [phase, setPhase] = useState("");
+  useEffect(() => { onQuery?.(query); }, [query, onQuery]);
   const history = useRef<(string | null)[]>([]);
   const inputRef = useRef<HTMLInputElement>(null);
   const fieldRef = useRef<HTMLDivElement>(null);
@@ -158,9 +161,18 @@ export default function Universe({ track, playing, onPlay, onOpen }: { track: Tr
 
   useEffect(() => {
     engine.focusKey = live.current.focusKey;
+    if (track.native) return;
     const angles: Record<string, number> = {}; engine.bodies.forEach((b, k) => { angles[k] = b.a; });
     localStorage.setItem(SAVE_KEY, JSON.stringify({ rot: engine.rot, focusKey: live.current.focusKey, angles }));
   }, [focusKey, track.id]);
+
+  useEffect(() => {
+    if (!track.native) return;
+    const visible = new Set(planets.map(p => p.key));
+    for (const key of engine.bodies.keys()) if (!visible.has(key)) engine.bodies.delete(key);
+    for (const key of engine.hov.keys()) if (!visible.has(key)) engine.hov.delete(key);
+    if (specCache.size > 64) specCache.clear();
+  }, [planets, track.native]);
 
   useEffect(() => () => setHover(null), []);
   // Identity text for the lockup: one title, one quiet line. Kept outside React's render path.
@@ -328,7 +340,7 @@ export default function Universe({ track, playing, onPlay, onOpen }: { track: Tr
         }
         ctx.globalAlpha = 1;
       }
-      saveClock += dt; if (saveClock > 4) { saveClock = 0; const angles: Record<string, number> = {}; engine.bodies.forEach((b, key) => { angles[key] = b.a; }); localStorage.setItem(SAVE_KEY, JSON.stringify({ rot: engine.rot, focusKey: live.current.focusKey, angles })); }
+      saveClock += dt; if (import.meta.env.MODE !== "native" && saveClock > 4) { saveClock = 0; const angles: Record<string, number> = {}; engine.bodies.forEach((b, key) => { angles[key] = b.a; }); localStorage.setItem(SAVE_KEY, JSON.stringify({ rot: engine.rot, focusKey: live.current.focusKey, angles })); }
       raf = requestAnimationFrame(frame);
     };
     raf = requestAnimationFrame(frame);
@@ -342,25 +354,26 @@ export default function Universe({ track, playing, onPlay, onOpen }: { track: Tr
     if (key && label) { setPhase(`Found ${label}`); window.setTimeout(() => setPhase("The field reorients"), 700); window.setTimeout(() => setPhase("Its neighbourhood gathers"), 1900); window.setTimeout(() => setPhase(""), 3600); }
   };
   useEffect(() => {
-    if (!hits[0]) return;
+    if (!hits[0] || query.trim().length < 2) return;
     const timer = window.setTimeout(() => focusOn(hits[0].key, hits[0].label), 450);
     return () => window.clearTimeout(timer);
-  }, [query]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [query, hits[0]?.key]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const goBack = () => { const prev = history.current.pop() ?? null; setQuery(""); setFocusKey(prev); setPhase(prev ? "Previous gravity restored" : "The center holds again"); window.setTimeout(() => setPhase(""), 2200); };
   useEffect(() => { const key = (e: KeyboardEvent) => { if (e.key === "/" && document.activeElement?.tagName !== "INPUT") { e.preventDefault(); inputRef.current?.focus(); } }; window.addEventListener("keydown", key); return () => window.removeEventListener("keydown", key); }, []);
 
   const relationText = (p: Planet) => {
+    if (track.native) return [p.track.tags[0], p.track.format.codec, p.track.year].filter(Boolean).join(" · ");
     const shared = p.members.some((m) => m.artist === track.artist) ? `shares an artist with ${track.title}` : p.members.some((m) => m.tags.some((t) => track.tags.includes(t))) ? `shares a ${p.members.flatMap((m) => m.tags).find((t) => track.tags.includes(t))} texture with the center` : `orbits at a distance from ${track.title}`;
     return `${["Inner", "Middle", "Outer"][p.ring]} orbit · ${Math.round(p.strength * 100)}% affinity · ${shared}`;
   };
 
   return <section className="universe" aria-label="AURELIS music universe">
-    <div className="field-intro"><span className="tiny-label">IN YOUR ORBIT NOW</span><p>{track.title}</p><small>{track.artist} · {track.mood}</small></div>
+    <div className="field-intro"><span className="tiny-label">IN YOUR ORBIT NOW</span><p>{track.title}</p><small>{track.artist}{track.mood && ` · ${track.mood}`}</small></div>
     <form className="orbit-search" role="search" onSubmit={(e) => { e.preventDefault(); if (hits[0]) focusOn(hits[0].key, hits[0].label); }}>
       <label className="tiny-label" htmlFor="orbit-search-input">SEARCH YOUR UNIVERSE <kbd>/</kbd></label>
-      <input ref={inputRef} id="orbit-search-input" value={query} onChange={(e) => setQuery(e.target.value)} placeholder="A song, an album, an artist" autoComplete="off" onKeyDown={(e) => { if (e.key === "Escape") { setQuery(""); setFocusKey(null); } }} />
-      {query.trim().length > 1 && <div className="orbit-hits">{hits.length ? hits.map((h) => <button type="button" key={h.key} onClick={() => focusOn(h.key, h.label)} className={h.key === focusKey ? "is-active" : ""}><span>{h.label}</span><small>{h.kind === "center" ? "PLAYING" : h.kind.toUpperCase()}</small></button>) : <span className="orbit-none">Nothing in this library answers to that.</span>}</div>}
+      <input ref={inputRef} id="orbit-search-input" maxLength={200} value={query} onChange={(e) => setQuery(e.target.value)} placeholder="A song, an album, an artist" autoComplete="off" onKeyDown={(e) => { if (e.key === "Escape") { setQuery(""); setFocusKey(null); } }} />
+      {query.trim().length > 1 && <div className="orbit-hits">{hits.length ? hits.map((h) => <button type="button" key={h.key} onClick={() => focusOn(h.key, h.label)} className={h.key === focusKey ? "is-active" : ""}><span>{h.label}</span><small>{h.kind === "center" ? track.native && !playing ? "CENTER" : "PLAYING" : h.kind.toUpperCase()}</small></button>) : <span className="orbit-none">Nothing in this library answers to that.</span>}</div>}
       <p className="orbit-phase" aria-live="polite">{phase}</p>
     </form>
     <div ref={fieldRef} className={`orbit-field ${focus ? "has-focus" : ""}`} tabIndex={0} aria-label="Orbital music field. Left and right arrows move focus between orbiting music; Escape releases focus."
@@ -402,9 +415,9 @@ export default function Universe({ track, playing, onPlay, onOpen }: { track: Tr
       <div ref={coreRef} className="orbit-core"><span ref={glowRef} className="center-glow" aria-hidden="true" /></div>
       <button ref={centerRef} className="orbit-current" onPointerEnter={(e) => { pointerAt(e); setHover("current", e.currentTarget); }} onPointerMove={pointerAt} onPointerLeave={() => unHover("current")} style={{ "--object-color": track.color } as React.CSSProperties} onClick={(e) => { e.stopPropagation(); onOpen(track); }} aria-label={`Now playing: ${track.title} by ${track.artist}. Open Now Playing`}>
         <div className="center-art planet-body" key={track.id}><span className="planet-surface"><Cover track={track} /><span className="planet-sweep" /></span><span className="planet-shade" /></div>
-        <div className="center-caption"><span className={`center-indicator ${playing ? "is-playing" : ""}`}><i /><i /><i /></span><strong>{track.title}</strong><small>{track.artist}</small><em>{playing ? "Now playing" : "Paused"} · open ↗</em></div>
+        <div className="center-caption"><span className={`center-indicator ${playing ? "is-playing" : ""}`}><i /><i /><i /></span><strong>{track.title}</strong><small>{track.artist}</small><em>{playing ? "Now playing" : status === "stopped" ? "Ready" : status === "finished" ? "Finished" : "Paused"} · open ↗</em></div>
       </button>
-      <span className="library-scale" aria-hidden="true">{tracks.length} recordings in orbit · the rest of your library, at a distance</span>
+      <span className="library-scale" aria-hidden="true">{track.native ? `${total} local tracks` : `${tracks.length} recordings in orbit · the rest of your library, at a distance`}</span>
     </div>
     {focus && <aside className="emergence" key={focus.key} aria-live="polite">
       <div className="emergence-art">{focus.kind === "artist" ? <span className="artist-orb" style={{ "--object-color": focus.track.color, "--deep": focus.track.colorDeep } as React.CSSProperties}>{initials(focus.title)}</span> : <Cover track={focus.track} />}</div>

@@ -35,7 +35,13 @@ export const createSpectrum = (): SpectrumState => ({ ...zero(), energy: 0, domi
 export const createResponse = (): UniverseVisualResponse => ({ pressure: 0, body: 0, illumination: 0, highlight: 0, sparkle: 0 });
 
 /** Bin index for a frequency in a log-spaced 20 Hz–20 kHz spectrum of n bins. */
-const binOf = (hz: number, n: number) => Math.round((Math.log(hz / 20) / Math.log(1000)) * (n - 1));
+const native = import.meta.env.MODE === "native";
+export let F_MIN = native ? 30 : 20, F_MAX = native ? 16000 : 20000;
+export function setOutputRate(rate: number) {
+  F_MAX = rate ? Math.min(16000, rate * .475) : 16000;
+  F_MIN = Math.max(1, Math.min(30, F_MAX / 2));
+}
+const binOf = (hz: number, n: number) => Math.min(n - 1, Math.round((Math.log(hz / F_MIN) / Math.log(F_MAX / F_MIN)) * (n - 1)));
 
 /** Band aggregation + normalization: mean energy of each band's bins, scaled by a per-band reference level. */
 const REFERENCE: Bands = { subBass: .7, bass: .65, lowMid: .55, mid: .45, upperMid: .35, presence: .3, brilliance: .25 };

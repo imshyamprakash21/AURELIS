@@ -1,0 +1,18 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "AURELIS Universe",
+  "identifier": "com.aurelis.universe",
+  "build": { "frontendDist": "../../ui/aurelis/dist-native" },
+  "app": {
+    "windows": [],
+    "security": {
+      "csp": "default-src 'none'; script-src 'self'; connect-src ipc: http://ipc.localhost; img-src 'self' data:; style-src 'self' 'unsafe-inline'; font-src 'self'; media-src 'none'; base-uri 'none'; object-src 'none'; frame-src 'none'; form-action 'none'",
+      "capabilities": [{
+        "identifier": "player",
+        "windows": ["main"],
+        "permissions": ["allow-subscribe", "allow-choose-folder", "allow-control", "allow-list-tracks"]
+      }]
+    }
+  },
+  "bundle": { "active": false, "icon": ["icons/icon.ico"] }
+}

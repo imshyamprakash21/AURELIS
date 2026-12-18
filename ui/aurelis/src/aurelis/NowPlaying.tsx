@@ -6,11 +6,11 @@ import { lineAt, parseLrc } from "./lrc";
 import Immersive from "./Immersive";
 import Analyser from "./Analyser";
 
-type Props = { track: Track; playing: boolean; elapsed: number; output: OutputState; onToggle: () => void; onPrev: () => void; onNext: () => void; onSeek: (t: number) => void; onBack: () => void };
+type Props = { track: Track; playing: boolean; elapsed: number; output: OutputState; onToggle: () => void; onPrev: () => void; onNext: () => void; onSeek: (t: number) => void; onBack: () => void; canNext?: boolean; canPrev?: boolean; canSeek?: boolean };
 type ImmersiveState = "closed" | "open" | "closing";
 
-const khz = (hz: number) => `${(hz / 1000).toFixed(hz % 1000 ? 1 : 0)} kHz`;
-export const qualityOf = (t: Track) => (t.format.lossless ? (t.format.sampleRate > 48000 || (t.format.bitDepth ?? 16) > 16 ? "Hi-Res Lossless" : "Lossless") : "Lossy");
+const khz = (hz?: number) => !hz ? "—" : `${(hz / 1000).toFixed(hz % 1000 ? 1 : 0)} kHz`;
+export const qualityOf = (t: Track) => t.format.lossless == null ? "—" : (t.format.lossless ? ((t.format.sampleRate ?? 0) > 48000 || (t.format.bitDepth ?? 16) > 16 ? "Hi-Res Lossless" : "Lossless") : "Lossy");
 export const resolutionOf = (t: Track) => `${t.format.bitDepth ? `${t.format.bitDepth}-bit / ` : ""}${khz(t.format.sampleRate)}`;
 
 const LEAD = .12;          // s — a line becomes active slightly before its stamp, as a singer's breath does
@@ -26,7 +26,7 @@ const ease = (v: number) => v * v * (3 - 2 * v);
  * Word highlighting exists only when the file carries word stamps — line-timed LRC is never split into words.
  */
 export function Lyrics({ track, onSeek, variant = "field" }: { track: Track; onSeek: (t: number) => void; variant?: "field" | "immersive" }) {
-  const lines = useMemo(() => parseLrc(track.lyrics), [track.lyrics]);
+  const lines = useMemo(() => track.native?.lines ?? parseLrc(track.lyrics), [track.native?.lines, track.lyrics]);
   // The active line is always derived from the clock. The rAF loop only requests a render at line boundaries;
   // any other render (seek, pause, track change) reads the clock directly, so the lyric updates in the same commit.
   const [, setBoundary] = useState(-2);
@@ -100,6 +100,8 @@ export function Lyrics({ track, onSeek, variant = "field" }: { track: Track; onS
   const follow = () => { window.clearTimeout(resume.current); setFollowing(true); };
   useEffect(() => () => window.clearTimeout(resume.current), []);
 
+  if (track.native?.plain) return <section className={`lyric-field lyric-${variant} native-plain`} aria-label="Lyrics">{track.native.plain}</section>;
+  if (!lines.length && track.native && !track.native.lines) return <section className={`lyric-field lyric-${variant} is-empty`} aria-label="Lyrics"><p>Looking for lyrics…</p></section>;
   if (!lines.length) return <section className={`lyric-field lyric-${variant} is-empty`} aria-label="Lyrics"><p>No synchronized lyrics found beside this file.</p><small>Place an .lrc file with the same name next to the recording.</small></section>;
   return <section ref={field} className={`lyric-field lyric-${variant} ${following ? "is-following" : "is-browsing"}`} aria-label="Synchronized lyrics">
     <div ref={scroller} className="lyric-scroll" tabIndex={0} aria-label="Lyrics. Select a line to play from it."
@@ -108,7 +110,7 @@ export function Lyrics({ track, onSeek, variant = "field" }: { track: Track; onS
       {lines.map((line, i) => {
         const d = i - index, cls = d === 0 ? "is-current" : d < 0 ? "is-past" : d === 1 ? "is-next" : "is-upcoming";
         return line.text ? <button key={`${track.id}-${i}`} data-line={i} className={`lyric-line ${cls}`} style={{ "--d": Math.min(5, Math.abs(d)) } as React.CSSProperties} onClick={() => { onSeek(line.time); follow(); }} aria-current={d === 0 ? "true" : undefined}>
-          <span className="lyric-text">{line.words ? line.words.map((w, k) => <span key={k} data-w={k} className="lyric-word">{w.text}{k < line.words!.length - 1 ? " " : ""}</span>) : line.text}</span><time>{formatTime(line.time)}</time>
+          <span className="lyric-text">{line.words ? line.words.map((w, k) => <span key={k} data-w={k} className="lyric-word">{w.text}{!track.native && k < line.words!.length - 1 ? " " : ""}</span>) : line.text}</span><time>{formatTime(line.time)}</time>
         </button> : <span key={`${track.id}-${i}`} data-line={i} className={`lyric-rest ${d === 0 ? "is-current" : ""}`} aria-hidden="true"><i /><i /><i /></span>;
       })}
     </div>
@@ -122,17 +124,17 @@ function SignalStrip({ track, output }: { track: Track; output: OutputState }) {
   const source: [string, string, string?][] = [
     ["Format", f.container, f.codec],
     ["Quality", qualityOf(track)],
-    ["Bit depth", f.bitDepth ? `${f.bitDepth}-bit` : "—", f.bitDepth ? undefined : "Lossy formats have no fixed bit depth"],
+    ["Bit depth", f.bitDepth ? `${f.bitDepth}-bit` : "—", f.bitDepth ? undefined : "Bit depth unavailable"],
     ["Sample rate", khz(f.sampleRate)],
-    ["Bitrate", `${f.bitrate.toLocaleString()} kbps${f.lossless ? " avg" : ""}`],
+    ["Bitrate", f.bitrate ? `${f.bitrate.toLocaleString()} kbps${f.lossless ? " avg" : ""}` : "—"],
     ["Channels", f.channels],
-    ["ReplayGain", f.replayGain ?? "Not tagged"],
+    ["ReplayGain", f.replayGain ?? (simulated ? "Not tagged" : "—")],
     ["File", f.path.split("/").pop() ?? f.path, f.path],
   ];
   const out: [string, string, string?][] = [
     ["Output", simulated ? "None · simulated playback" : output.device ?? "Not reported", simulated ? "The prototype has no audio engine; nothing is sent to a device." : undefined],
     ["Output rate", output.sampleRate ? khz(output.sampleRate) : "Not reported"],
-    ["DSP", output.dsp.length ? output.dsp.join(" → ") : "Off"],
+    ["DSP", output.dsp.length ? output.dsp.join(" → ") : simulated ? "Off" : "—"],
     ...(!simulated && output.bitPerfect === true ? [["Path", "Bit-perfect (reported)"] as [string, string]] : []),
   ];
   const row = (items: [string, string, string?][], cls: string) => <dl className={cls}>{items.map(([k, v, title]) => <div key={k} title={title}><dt>{k}</dt><dd className={(k === "Format" || k === "Quality") && f.lossless ? "is-lossless" : ""}>{v}</dd></div>)}</dl>;
@@ -141,7 +143,7 @@ function SignalStrip({ track, output }: { track: Track; output: OutputState }) {
 
 function useKey(fn: (e: KeyboardEvent) => void) { useEffect(() => { window.addEventListener("keydown", fn); return () => window.removeEventListener("keydown", fn); }); }
 
-export default function NowPlaying({ track, playing, elapsed, output, onToggle, onPrev, onNext, onSeek }: Props) {
+export default function NowPlaying({ track, playing, elapsed, output, onToggle, onPrev, onNext, onSeek, canNext = true, canPrev = true, canSeek = true }: Props) {
   const [immersive, setImmersive] = useState<ImmersiveState>("closed");
   const [spectrumOpen, setSpectrumOpen] = useState(false);
   const art = useRef<HTMLDivElement>(null), enter = useRef<HTMLButtonElement>(null), scroll = useRef<HTMLDivElement>(null);
@@ -158,8 +160,8 @@ export default function NowPlaying({ track, playing, elapsed, output, onToggle, 
     return () => window.clearTimeout(t);
   }, [spectrumOpen]);
 
-  const lines = useMemo(() => parseLrc(track.lyrics), [track.lyrics]);
-  const words = lines.some((l) => l.words), sync = !lines.length ? "No lyrics file" : words ? "Word-synced" : "Line-synced";
+  const lines = useMemo(() => track.native?.lines ?? parseLrc(track.lyrics), [track.native?.lines, track.lyrics]);
+  const words = lines.some((l) => l.words), sync = track.native?.plain ? "Plain text" : !lines.length ? (track.native && !track.native.lines ? "Loading" : "No lyrics file") : words ? "Word-synced" : "Line-synced";
   const live = environment.source.kind !== "simulated";
   const remaining = Math.max(0, track.duration - elapsed);
   return <section className={`player is-${immersive} ${spectrumOpen ? "has-open-spectrum" : ""}`} aria-label="Now playing">
@@ -173,17 +175,17 @@ export default function NowPlaying({ track, playing, elapsed, output, onToggle, 
               <div className="deck-id">
                 <h1 key={track.id} title={track.title}>{track.title}</h1>
                 <p className="deck-artist">{track.artist}</p>
-                <p className="deck-album" title={`${track.album} · ${track.year}`}>{track.album}<i aria-hidden="true">·</i>{track.year}</p>
+                <p className="deck-album" title={[track.album, track.year].filter(Boolean).join(" · ")}>{track.album}{track.year && <><i aria-hidden="true">·</i>{track.year}</>}</p>
               </div>
               <div className="deck-seek">
-                <input aria-label="Seek" type="range" min="0" max={track.duration} step=".1" value={elapsed} onChange={(e) => onSeek(Number(e.target.value))} style={{ "--p": `${(elapsed / track.duration) * 100}%` } as React.CSSProperties} aria-valuetext={`${formatTime(elapsed)} of ${formatTime(track.duration)}`} />
+                <input disabled={!canSeek || !track.duration} aria-label="Seek" type="range" min="0" max={track.duration} step=".1" value={elapsed} onChange={(e) => onSeek(Number(e.target.value))} style={{ "--p": `${(elapsed / (track.duration || 1)) * 100}%` } as React.CSSProperties} aria-valuetext={`${formatTime(elapsed)} of ${formatTime(track.duration)}`} />
               </div>
               <div className="deck-controls">
                 <time aria-label="Elapsed">{formatTime(elapsed)}</time>
-                <button className="ctl ctl-glass" onClick={onPrev} aria-label="Previous track"><span className="skip-glyph is-prev" /></button>
+                <button className="ctl ctl-glass" disabled={!canPrev} onClick={onPrev} aria-label="Previous track"><span className="skip-glyph is-prev" /></button>
                 <button className="ctl ctl-play" onClick={onToggle} aria-label={playing ? "Pause" : "Play"}><PlayGlyph playing={playing} /></button>
-                <button className="ctl ctl-glass" onClick={onNext} aria-label="Next track"><span className="skip-glyph" /></button>
-                <time aria-label="Remaining">−{formatTime(remaining)}</time>
+                <button className="ctl ctl-glass" disabled={!canNext} onClick={onNext} aria-label="Next track"><span className="skip-glyph" /></button>
+                <time aria-label="Remaining">{track.duration ? `−${formatTime(remaining)}` : "—"}</time>
               </div>
             </div>
           </div>
@@ -203,6 +205,6 @@ export default function NowPlaying({ track, playing, elapsed, output, onToggle, 
         <SignalStrip track={track} output={output} />
       </div>
     </div>
-    {immersive !== "closed" && <Immersive track={track} playing={playing} elapsed={elapsed} origin={art} closing={immersive === "closing"} onToggle={onToggle} onPrev={onPrev} onNext={onNext} onSeek={onSeek} onExit={close} onClosed={() => { setImmersive("closed"); requestAnimationFrame(() => enter.current?.focus({ preventScroll: true })); }} />}
+    {immersive !== "closed" && <Immersive canSeek={canSeek} canPrev={canPrev} canNext={canNext} track={track} playing={playing} elapsed={elapsed} origin={art} closing={immersive === "closing"} onToggle={onToggle} onPrev={onPrev} onNext={onNext} onSeek={onSeek} onExit={close} onClosed={() => { setImmersive("closed"); requestAnimationFrame(() => enter.current?.focus({ preventScroll: true })); }} />}
   </section>;
 }

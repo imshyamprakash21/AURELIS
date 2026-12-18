@@ -7,6 +7,8 @@ mod library_search;
 mod library_test;
 mod player_controller;
 mod presentation;
+#[cfg(windows)]
+pub mod windows_media;
 
 pub use application::desktop::{
     AlbumSummary, ArtistSummary, ArtworkImageFormat, ArtworkView, DesktopApplication,

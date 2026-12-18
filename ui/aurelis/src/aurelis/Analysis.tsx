@@ -1,6 +1,7 @@
 import { useMemo } from "react";
 import { summarize, trackOf } from "./history";
-import { formatTime, tracks } from "./library";
+import { formatTime } from "./library";
+import { tracks } from "./demo";
 
 const arc = (r: number, a0: number, a1: number) => { const p = (a: number) => `${200 + Math.cos(a - Math.PI / 2) * r} ${200 + Math.sin(a - Math.PI / 2) * r}`; return `M${p(a0)}A${r} ${r} 0 ${a1 - a0 > Math.PI ? 1 : 0} 1 ${p(a1)}`; };
 

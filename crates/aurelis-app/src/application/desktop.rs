@@ -305,6 +305,11 @@ impl DesktopApplication {
         self.tracks.get(self.library.index_of(track_id)?)
     }
 
+    /// Return source tags without artist or album folder fallbacks.
+    pub fn track_metadata(&self, id: TrackId) -> Option<&aurelis_core::audio::AudioMetadata> {
+        self.library.get(id).map(Track::metadata)
+    }
+
     pub fn track_by_path(&self, path: &Path) -> Option<&TrackSummary> {
         self.track(self.library.get_by_path(path)?.id())
     }
@@ -915,16 +920,20 @@ impl DesktopApplication {
         Ok(result)
     }
 
-    /// Seek to an absolute position using the controller's existing
-    /// second-based seek operation.
+    /// Keep sub-second precision for the lyric and transport controls.
     pub fn seek_to(&mut self, position: Duration) -> Result<(), String> {
-        let duration = self.player.snapshot(&self.library).duration();
-        let position = duration.map_or(position, |duration| position.min(duration));
-        let current_seconds = self.player.position().as_secs().min(i64::MAX as u64) as i64;
-        let target_seconds = position.as_secs().min(i64::MAX as u64) as i64;
         self.player
-            .seek_by_seconds(target_seconds.saturating_sub(current_seconds))
+            .seek_to(position)
             .map_err(|error| error.to_string())
+    }
+
+    pub fn output_rate(&self) -> Option<u32> {
+        self.player.output_rate()
+    }
+
+    /// Get the latest measured frame without cloning the playback queue.
+    pub fn spectrum(&self) -> SpectrumSnapshot {
+        self.player.spectrum_snapshot()
     }
 
     pub fn artwork_loading_track(&self) -> Option<TrackId> {

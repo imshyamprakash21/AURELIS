@@ -1,5 +1,6 @@
 use std::{
     error::Error,
+    io::{self, Write},
     sync::{
         Arc, Mutex,
         atomic::{AtomicU32, AtomicU64, Ordering},
@@ -297,7 +298,8 @@ impl PlaybackEngine {
     }
 
     fn start_worker(&mut self) -> Result<(), Box<dyn Error>> {
-        println!("Starting playback...");
+        // A detached GUI process can lose stdout while the player is running.
+        let _ = writeln!(io::stdout(), "Starting playback...");
 
         // Finish a previous asynchronous stop before reusing shared playback state.
         self.worker = None;
@@ -328,7 +330,7 @@ impl PlaybackEngine {
         self.poll_end().map(|result| {
             result.map(|reason| {
                 if reason == PlaybackEndReason::Completed {
-                    println!("Playback complete.");
+                    let _ = writeln!(io::stdout(), "Playback complete.");
                 }
             })
         })
@@ -396,12 +398,22 @@ impl PlaybackEngine {
     /// asynchronously; positive offsets seek forward and negative offsets
     /// seek backward. The target is clamped to the track duration.
     pub fn seek_by_seconds(&mut self, offset_seconds: i64) -> Result<(), Box<dyn Error>> {
+        self.seek_to(seek_target(
+            self.position(),
+            offset_seconds,
+            self.metadata.duration,
+        ))
+    }
+
+    /// Submit an absolute position through the same coalescing worker queue.
+    pub fn seek_to(&mut self, position: Duration) -> Result<(), Box<dyn Error>> {
         if !matches!(self.state, PlaybackState::Playing | PlaybackState::Paused) {
             return Err("Cannot seek unless playback is active".into());
         }
-
-        let current = self.position();
-        let target = seek_target(current, offset_seconds, self.metadata.duration);
+        let target = self
+            .metadata
+            .duration
+            .map_or(position, |end| position.min(end));
         let worker = self
             .worker
             .as_ref()
@@ -446,7 +458,9 @@ impl PlaybackEngine {
     /// the old blocking behavior.
     pub fn wait(&mut self) -> Result<(), Box<dyn Error>> {
         match self.wait_end()? {
-            PlaybackEndReason::Completed => println!("Playback complete."),
+            PlaybackEndReason::Completed => {
+                let _ = writeln!(io::stdout(), "Playback complete.");
+            }
             PlaybackEndReason::Stopped => {}
         }
 

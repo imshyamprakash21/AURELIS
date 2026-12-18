@@ -1,0 +1,50 @@
+.native-empty {
+  position: absolute;
+  inset: 58% 0 auto;
+  text-align: center;
+  z-index: 4;
+  color: #aaa8a4;
+  font-size: 13px;
+}
+.native-empty h1 { font: 300 28px var(--display); color: #e9e6e2; }
+.native-empty p { margin: 10px 0 24px; }
+.native .native-folder { color: #e9c3a0; display: inline-flex; }
+.native .top-listening { max-width: 17vw; text-overflow: ellipsis; overflow: hidden; white-space: nowrap; }
+.native-volume { display: flex; align-items: center; gap: 10px; font-size: 11px; color: #b1afa7; font-variant-numeric: tabular-nums; }
+.native-volume input { width: 84px; height: 3px; accent-color: #e9c3a0; cursor: pointer; }
+.native .ctl:disabled, .native input:disabled { opacity: .4; cursor: default; }
+.native .cover-native { display: grid; place-items: center; background: linear-gradient(145deg,#604a42,#211f23); color: #e9c3a0; }
+.native .cover-native img { width: 100%; height: 100%; object-fit: cover; position: absolute; inset: 0; }
+.native .native-plain { padding: 22px 0; overflow: auto; white-space: pre-wrap; font-size: clamp(15px,1.5vw,26px); line-height: 1.65; color: #ccc7c1; }
+.native .native-library { top: 64px; height: calc(100vh - 64px); padding-top: 40px; }
+.native-tools { display: flex; align-items: center; gap: 28px; margin: 24px 0; }
+.native-tools input {
+  background: transparent;
+  border: none;
+  border-bottom: 1px solid #ffffff26;
+  color: #eee8e1;
+  font-size: 15px;
+  padding: 6px 0;
+  width: min(400px,50vw);
+}
+.native-row {
+  display: grid;
+  grid-template-columns: 2fr 1.3fr 1.6fr 70px 54px;
+  gap: 18px;
+  padding: 14px 8px;
+  width: 100%;
+  text-align: left;
+  background: transparent;
+  border: none;
+  border-top: 1px solid #ffffff12;
+  color: #aaa8a4;
+  font-size: 13px;
+}
+.native-row span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.native-row span:first-child { color: #e9e6e2; }
+.native-row[aria-current=true] span:first-child, .native-row:hover span:first-child { color: #e9c3a0; }
+.native-row:hover { background: #ffffff06; }
+.native-ranking { display: inline-block; vertical-align: top; width: 46%; margin: 36px 4% 0 0; color: #aaa8a4; font-size: 13px; }
+.native-ranking .an-name { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.native-error { position: fixed; z-index: 100; bottom: 24px; left: 50%; transform: translateX(-50%); background: #231f20; color: #eedcce; font-size: 13px; padding: 14px 20px; }
+.native-error button { background: none; border: 0; margin-left: 18px; color: #e9c3a0; }

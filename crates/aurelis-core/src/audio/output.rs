@@ -1,4 +1,5 @@
 use std::error::Error;
+use std::io::{self, Write};
 use std::sync::{
     Arc,
     atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering},
@@ -240,7 +241,7 @@ impl AudioOutput {
                         callback_flag.store(true, Ordering::Relaxed);
                     }
 
-                    eprintln!("Audio output error: {message}");
+                    let _ = writeln!(io::stderr(), "Audio output error: {message}");
                 },
                 None,
             )?,
@@ -301,7 +302,7 @@ impl AudioOutput {
 
     pub fn push_samples(&self, samples: &[f32]) {
         if let Err(error) = self.try_push_samples(samples) {
-            eprintln!("Audio output error: {error}");
+            let _ = writeln!(io::stderr(), "Audio output error: {error}");
         }
     }
 

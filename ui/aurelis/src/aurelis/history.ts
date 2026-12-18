@@ -1,4 +1,5 @@
-import { tracks, type Track } from "./library";
+import type { Track } from "./library";
+import { tracks } from "./demo";
 // Deterministic listening history (stands in for the local play-log database).
 export type Play = { trackId: string; day: number; hour: number; listened: number; skipped: boolean };
 const rnd = (i: number) => { const v = Math.sin(i * 12.9898 + 78.233) * 43758.5453; return v - Math.floor(v); };

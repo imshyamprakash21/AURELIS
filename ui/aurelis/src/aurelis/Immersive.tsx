@@ -6,6 +6,7 @@ import { Lyrics, resolutionOf } from "./NowPlaying";
 import Analyser from "./Analyser";
 
 type Props = {
+  canNext: boolean; canPrev: boolean; canSeek: boolean;
   track: Track; playing: boolean; elapsed: number; closing: boolean; origin: RefObject<HTMLElement | null>;
   onToggle: () => void; onPrev: () => void; onNext: () => void; onSeek: (t: number) => void; onExit: () => void; onClosed: () => void;
 };
@@ -22,7 +23,7 @@ const flip = (from: DOMRect, to: DOMRect) => `translate(${from.left - to.left}px
  * remounts the lyrics or touches playback. The environment is driven by the shared analysis state
  * (smoothed, clamped) and settles when playback pauses.
  */
-export default function Immersive({ track, playing, elapsed, closing, origin, onToggle, onPrev, onNext, onSeek, onExit, onClosed }: Props) {
+export default function Immersive({ canNext, canPrev, canSeek, track, playing, elapsed, closing, origin, onToggle, onPrev, onNext, onSeek, onExit, onClosed }: Props) {
   const root = useRef<HTMLDivElement>(null), art = useRef<HTMLDivElement>(null), current = useRef(track); current.current = track;
   const [view, setView] = useState<View>(() => { try { return localStorage.getItem(VIEW_KEY) === "spectrum" ? "spectrum" : "atmosphere"; } catch { return "atmosphere"; } });
   const [fieldMounted, setFieldMounted] = useState(view === "spectrum");
@@ -104,7 +105,7 @@ export default function Immersive({ track, playing, elapsed, closing, origin, on
     return () => { window.clearTimeout(t); evs.forEach((e) => el.removeEventListener(e, wake)); el.removeEventListener("keydown", key); };
   }, []);
 
-  const remaining = Math.max(0, track.duration - elapsed), simulated = environment.fft.kind === "simulated";
+  const remaining = Math.max(0, track.duration - elapsed), simulated = import.meta.env.MODE !== "native" && environment.fft.kind === "simulated";
   return <div ref={root} className={`imv view-${view} ${playing ? "is-playing" : "is-paused"} ${closing ? "is-closing" : ""}`} role="dialog" aria-modal="true" aria-label={`Immersive: ${track.title}`} tabIndex={-1}>
     <div className="imv-env" aria-hidden="true">
       <i className="imv-base" /><i className="imv-cloud c1" /><i className="imv-cloud c2" /><i className="imv-cloud c3" />
@@ -126,7 +127,7 @@ export default function Immersive({ track, playing, elapsed, closing, origin, on
           <div ref={art} className="imv-art">
             <i className="imv-edge" aria-hidden="true" />
             {faces.prev && <div key={faces.prev.id} className="imv-face is-leaving" aria-hidden="true"><Cover track={faces.prev} large /></div>}
-            <div key={faces.cur.id} className={`imv-face ${faces.prev ? "is-entering" : ""}`}><Cover track={faces.cur} large /></div>
+            <div key={faces.cur.id} className={`imv-face ${faces.prev ? "is-entering" : ""}`}><Cover track={track} large /></div>
             <i className="imv-rim" aria-hidden="true" />
           </div>
         </div>
@@ -138,12 +139,12 @@ export default function Immersive({ track, playing, elapsed, closing, origin, on
 
     <div className="imv-dock-row">
       <div className="imv-dock" role="group" aria-label="Playback controls">
-        <button className="ctl" onClick={onPrev} aria-label="Previous track"><span className="skip-glyph is-prev" /></button>
+        <button className="ctl" disabled={!canPrev} onClick={onPrev} aria-label="Previous track"><span className="skip-glyph is-prev" /></button>
         <button className="ctl ctl-play" onClick={onToggle} aria-label={playing ? "Pause" : "Play"}><PlayGlyph playing={playing} /></button>
-        <button className="ctl" onClick={onNext} aria-label="Next track"><span className="skip-glyph" /></button>
+        <button className="ctl" disabled={!canNext} onClick={onNext} aria-label="Next track"><span className="skip-glyph" /></button>
         <time>{formatTime(elapsed)}</time>
-        <input aria-label="Seek" type="range" min="0" max={track.duration} step=".1" value={elapsed} onChange={(e) => onSeek(Number(e.target.value))} style={{ "--p": `${(elapsed / track.duration) * 100}%` } as React.CSSProperties} aria-valuetext={`${formatTime(elapsed)} of ${formatTime(track.duration)}`} />
-        <time>−{formatTime(remaining)}</time>
+        <input disabled={!canSeek || !track.duration} aria-label="Seek" type="range" min="0" max={track.duration} step=".1" value={elapsed} onChange={(e) => onSeek(Number(e.target.value))} style={{ "--p": `${(elapsed / (track.duration || 1)) * 100}%` } as React.CSSProperties} aria-valuetext={`${formatTime(elapsed)} of ${formatTime(track.duration)}`} />
+        <time>{track.duration ? `−${formatTime(remaining)}` : "—"}</time>
       </div>
     </div>
   </div>;

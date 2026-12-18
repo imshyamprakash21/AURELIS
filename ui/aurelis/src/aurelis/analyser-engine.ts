@@ -122,7 +122,10 @@ export class SimulatedFft implements FftSource {
 }
 
 // ── Bar analyser ──────────────────────────────────────────────────────────────────────────────────
-export const F_MIN = 20, F_MAX = 20000, DB_FLOOR = -60, DB_CEIL = 0;
+const native = import.meta.env.MODE === "native";
+export const DB_FLOOR = native ? -72 : -60, DB_CEIL = 0;
+import { F_MIN, F_MAX } from "./spectrum";
+export { F_MIN, F_MAX, setOutputRate } from "./spectrum";
 export const OCTAVES = Math.log2(F_MAX / F_MIN);
 /** Normalized horizontal position of a frequency: log(f / 20) / log(20000 / 20). */
 export const xOf = (hz: number) => Math.log(hz / F_MIN) / Math.log(F_MAX / F_MIN);
@@ -162,10 +165,11 @@ export class BarAnalyser {
     const g = reduced ? T.reducedPeakGravity : T.peakGravity; let settled = true;
     for (let i = 0; i < this.count; i++) {
       let m = 0;
-      if (this.kHi[i] >= this.kLo[i]) { for (let k = this.kLo[i]; k <= this.kHi[i]; k++) if (mags[k] > m) m = mags[k]; }
+      if (native) m = mags[i];
+      else if (this.kHi[i] >= this.kLo[i]) { for (let k = this.kLo[i]; k <= this.kHi[i]; k++) if (mags[k] > m) m = mags[k]; }
       else { const c = this.kc[i], a = Math.floor(c), f = c - a; m = (mags[a] ?? 0) * (1 - f) + (mags[a + 1] ?? 0) * f; } // bar narrower than a bin
-      const db = m > 1e-7 ? Math.min(DB_CEIL, Math.max(DB_FLOOR, 20 * Math.log10(m))) : DB_FLOOR;
-      const v = this.level[i] += (db - this.level[i]) * (db > this.level[i] ? ka : kr);
+      const db = native ? DB_FLOOR * (1 - m) : m > 1e-7 ? Math.min(DB_CEIL, Math.max(DB_FLOOR, 20 * Math.log10(m))) : DB_FLOOR;
+      const v = this.level[i] = native ? db : this.level[i] + (db - this.level[i]) * (db > this.level[i] ? ka : kr);
       if (v - DB_FLOOR > .05) settled = false;
       if (!peaks) { this.peak[i] = v; continue; }
       if (v >= this.peak[i]) { this.peak[i] = v; this.hold[i] = now + T.peakHold; this.vel[i] = 0; }

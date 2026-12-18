@@ -100,6 +100,10 @@ pub(crate) trait PlaybackControlTarget {
     fn stop(&mut self);
     fn seek_by_seconds(&mut self, offset_seconds: i64) -> AppResult<()>;
     fn position(&self) -> Duration;
+    fn seek_to(&mut self, position: Duration) -> AppResult<()>;
+    fn output_rate(&self) -> Option<u32> {
+        None
+    }
     fn total_duration(&self) -> Option<Duration>;
     fn poll(
         &mut self,
@@ -169,6 +173,14 @@ impl PlaybackControlTarget for PlaybackEngine {
 
     fn seek_by_seconds(&mut self, offset_seconds: i64) -> AppResult<()> {
         PlaybackEngine::seek_by_seconds(self, offset_seconds)
+    }
+
+    fn seek_to(&mut self, position: Duration) -> AppResult<()> {
+        PlaybackEngine::seek_to(self, position)
+    }
+
+    fn output_rate(&self) -> Option<u32> {
+        Some(self.output_spec().sample_rate)
     }
 
     fn position(&self) -> Duration {
@@ -665,6 +677,17 @@ impl PlaybackControlTarget for PlayerController {
         session.seek_by_seconds(offset_seconds)
     }
 
+    fn seek_to(&mut self, position: Duration) -> AppResult<()> {
+        self.engine
+            .as_mut()
+            .ok_or("Cannot seek unless playback is active")?
+            .seek_to(position)
+    }
+
+    fn output_rate(&self) -> Option<u32> {
+        self.engine.as_ref().and_then(|engine| engine.output_rate())
+    }
+
     fn position(&self) -> Duration {
         match self.session.state {
             PlaybackStatus::Playing | PlaybackStatus::Paused => self
@@ -869,6 +892,10 @@ mod tests {
             }
             state.seek_offsets.push(offset_seconds);
             Ok(())
+        }
+
+        fn seek_to(&mut self, position: Duration) -> AppResult<()> {
+            self.seek_by_seconds(position.as_secs() as i64 - self.position().as_secs() as i64)
         }
 
         fn position(&self) -> Duration {

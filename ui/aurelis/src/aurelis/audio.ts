@@ -1,6 +1,6 @@
 import type { Track } from "./library";
 import { SpectrumProcessor, spectralProfile, type SpectralProfile } from "./spectrum";
-import { SimulatedFft, type FftSource } from "./analyser-engine";
+import { SimulatedFft, type FftSource, setOutputRate } from "./analyser-engine";
 
 /** One frame of audio analysis. A real Web Audio AnalyserNode / native FFT fills exactly this shape. */
 export type AnalysisFrame = {
@@ -17,7 +17,8 @@ export interface AnalysisSource {
 /** Output pipeline as reported by the audio engine. `null` = not reported / not verified; never display a guess. */
 export type OutputState = { engine: "simulated" | "native"; device: string | null; sampleRate: number | null; mode: "Exclusive" | "Shared" | null; bitPerfect: boolean | null; dsp: string[]; volume: number };
 
-export const BANDS = 56;
+const native = import.meta.env.MODE === "native";
+export const BANDS = native ? 40 : 56;
 export const createFrame = (): AnalysisFrame => ({ spectrum: new Float32Array(BANDS), rms: 0, bass: 0, mid: 0, high: 0, onset: 0, bpm: null, loudnessLufs: null, dynamicRange: null });
 
 const hash = (s: string) => { let h = 2166136261; for (const c of s) h = Math.imul(h ^ c.charCodeAt(0), 16777619); return (h >>> 0) / 4294967295; };
@@ -81,7 +82,7 @@ export function extractPalette(src: CanvasImageSource): { light: string; mid: st
 /** Playback clock: the UI renders time from here every frame instead of from React state. */
 export const playback = {
   position: 0, playing: false, stamp: performance.now(),
-  now() { return this.playing ? this.position + (performance.now() - this.stamp) / 1000 : this.position; },
+  now() { return this.playing ? this.position + Math.min(native ? .35 : Infinity, (performance.now() - this.stamp) / 1000) : this.position; },
   set(position: number, playing: boolean) { this.position = position; this.playing = playing; this.stamp = performance.now(); },
 };
 
@@ -91,9 +92,10 @@ export const rgba = (c: number[], a: number) => `rgba(${c[0] | 0},${c[1] | 0},${
 
 /** Shared environment: one analysis + palette ticker for the whole app; renderers read it in their own rAF. */
 export const environment = {
-  source: new SimulatedAnalysis() as AnalysisSource & { setTrack?: (t: Track) => void },
+  source: (native ? { kind: "native", sample() {} } : new SimulatedAnalysis()) as AnalysisSource & { setTrack?: (t: Track) => void },
   frame: createFrame(),
-  fft: new SimulatedFft() as FftSource, // bin-level FFT for the precision analyser; read only while it is mounted
+  fft: (native ? { kind: "native", get sampleRate() { return outputRate; }, fftSize: 4096,
+    read(out: Float32Array) { out.set(environment.frame.spectrum); } } : new SimulatedFft()) as FftSource,
   light: [233, 195, 160], mid: [168, 114, 106], deep: [42, 28, 39],
   target: { light: [233, 195, 160], mid: [168, 114, 106], deep: [42, 28, 39] },
   reduced: false, track: null as Track | null,
@@ -102,6 +104,30 @@ export const environment = {
   response: { speed: 1, spectrum: .6, brightness: .7, particles: .5, lyric: .5, orbit: 1, glow: .6 } as ResponseState,
   setTrack(t: Track) { this.track = t; this.source.setTrack?.(t); this.fft.setTrack?.(t); this.target = { light: hexRgb(t.palette.light), mid: hexRgb(t.palette.mid), deep: hexRgb(t.palette.deep) }; },
 };
+
+let outputRate = 0;
+export function nativeRate(rate: number) {
+  outputRate = rate;
+  setOutputRate(rate);
+}
+
+// One native output meter per bar. The broad visual responses are averages,
+// never fabricated bins or claims about loudness, tempo or mood.
+export function nativeFrame(bands?: number[]) {
+  const f = environment.frame;
+  if (bands?.length === 40) f.spectrum.set(bands);
+  else f.spectrum.fill(0);
+  const mean = (start: number, end: number) => {
+    let sum = 0;
+    for (let i = start; i < end; ++i) sum += f.spectrum[i];
+    return sum / (end - start);
+  };
+  f.bass = mean(0, 13);
+  f.mid = mean(13, 27);
+  f.high = mean(27, 40);
+  f.rms = mean(0, 40);
+  environment.response.glow = .5 + f.bass * .4;
+}
 
 let last = performance.now(), started = false;
 export function startEnvironment(root: () => HTMLElement | null) {
@@ -113,7 +139,7 @@ export function startEnvironment(root: () => HTMLElement | null) {
     environment.spectrum.update(environment.frame, dt, environment.reduced);
     const k = 1 - Math.exp(-dt * .9); // ~3s palette crossfade
     environment.light = mixHex(environment.light, environment.target.light, k); environment.mid = mixHex(environment.mid, environment.target.mid, k); environment.deep = mixHex(environment.deep, environment.target.deep, k);
-    if (environment.track) { const m = moodFor(environment.track, environment.frame), r = responseFor(m, environment.frame), q = 1 - Math.exp(-dt * 2); environment.mood = m; (Object.keys(r) as (keyof ResponseState)[]).forEach((key) => { environment.response[key] += (r[key] - environment.response[key]) * q; }); }
+    if (!native && environment.track) { const m = moodFor(environment.track, environment.frame), r = responseFor(m, environment.frame), q = 1 - Math.exp(-dt * 2); environment.mood = m; (Object.keys(r) as (keyof ResponseState)[]).forEach((key) => { environment.response[key] += (r[key] - environment.response[key]) * q; }); }
     const el = root(), f = environment.frame, calm = environment.reduced ? .25 : 1;
     if (el) { // a handful of custom properties on one element — CSS does the rest
       el.style.setProperty("--env-light", rgba(environment.light, 1)); el.style.setProperty("--env-mid", rgba(environment.mid, 1)); el.style.setProperty("--env-deep", rgba(environment.deep, 1));

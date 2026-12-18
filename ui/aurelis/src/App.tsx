@@ -7,7 +7,7 @@ import Analysis from "./aurelis/Analysis";
 import { AurelisMark } from "./aurelis/Logo";
 import CenterSymbol from "./aurelis/CenterSymbol";
 import { environment, playback, startEnvironment, type OutputState } from "./aurelis/audio";
-import { tracks } from "./aurelis/library";
+import { tracks } from "./aurelis/demo";
 
 type Screen = "intro" | "universe" | "nowPlaying" | "dna" | "analysis";
 const NAV: [Screen, string][] = [["universe", "Universe"], ["dna", "Listening DNA"], ["analysis", "Analysis"]];
@@ -77,7 +77,7 @@ export default function App() {
         <button className="menu-button" onClick={() => setShowMenu(!showMenu)} aria-label="Environment menu" aria-expanded={showMenu}>•••</button>{showMenu && <div className="menu"><button onClick={() => { setForming(false); nav("intro"); }}>Replay opening</button><button onClick={reset}>Reset demo state</button><p>Space play · N now playing · I immersive · / search</p></div>}
       </div>
     </header>
-    {(screen === "universe" || (intro && forming)) && <Universe key="u" track={track} playing={playing} onPlay={(t) => change(t.id)} onOpen={(t) => { if (t.id !== trackId) change(t.id); setScreen("nowPlaying"); }} />}
+    {(screen === "universe" || (intro && forming)) && <Universe tracks={tracks} key="u" track={track} playing={playing} onPlay={(t) => change(t.id)} onOpen={(t) => { if (t.id !== trackId) change(t.id); setScreen("nowPlaying"); }} />}
     {screen === "nowPlaying" && <NowPlaying key="np" track={track} playing={playing} elapsed={elapsed} output={OUTPUT} onToggle={toggle} onPrev={() => step(-1)} onNext={() => step(1)} onSeek={seek} onBack={() => setScreen("universe")} />}
     {screen === "dna" && <Dna />}
     {screen === "analysis" && <Analysis />}

@@ -3,7 +3,8 @@ import { environment, playback, rgba } from "./audio";
 import { BAND_REGION, BarAnalyser, DB_FLOOR, F_MAX, F_MIN, OCTAVES, bandAt, xOf } from "./analyser-engine";
 
 const PEAK_KEY = "aurelis.analyser.peakHold";
-const BANDS_PER_OCTAVE = 12, BAND_COUNT = Math.round(BANDS_PER_OCTAVE * OCTAVES); // 120 × 1/12 octave
+const native = import.meta.env.MODE === "native";
+const BANDS_PER_OCTAVE = native ? 4 : 12, BAND_COUNT = native ? 40 : Math.round(BANDS_PER_OCTAVE * OCTAVES);
 const LABEL_FREQS = [20, 30, 40, 50, 60, 80, 100, 150, 200, 300, 400, 500, 600, 800, 1000, 1500, 2000, 3000, 4000, 5000, 6000, 8000, 10000, 12000, 15000, 20000];
 const CHAMPAGNE = [228, 200, 156];
 const MONO = "10px ui-monospace, 'SF Mono', Menlo, monospace";
@@ -19,7 +20,8 @@ const engine = {
     if (now === this.stamp) return; // another view already advanced this frame
     const dt = this.stamp < 0 ? 1 / 60 : Math.min(.05, Math.max(0, now - this.stamp) / 1000); this.stamp = now;
     const src = environment.fft;
-    if (this.mags.length !== src.fftSize / 2) this.mags = new Float32Array(src.fftSize / 2);
+    const length = native ? BAND_COUNT : src.fftSize / 2;
+    if (this.mags.length !== length) this.mags = new Float32Array(length);
     this.an.configure(BAND_COUNT, src.sampleRate, src.fftSize);
     if (environment.track?.id !== this.track) { this.track = environment.track?.id; this.an.reset(); this.idle = false; } // new track: new analysis state
     if (playback.playing) { src.read(this.mags, playback.now()); this.idle = false; }
@@ -56,13 +58,16 @@ export default function Analyser({ variant = "standard", active = true, expanded
     let W = 0, H = 0, dpr = 1, plotW = 0, plotH = 0, labels: { x: number; text: string }[] = [], hover: number | null = null, raf = 0, drawn = -1, dirty = true;
     let texts = ["", "", "", "", ""];
 
+    const frequencies = () => [F_MIN, ...LABEL_FREQS.filter(f => f > F_MIN && f < F_MAX), F_MAX];
+    let maxHz = F_MAX;
     const layout = () => {
+      maxHz = F_MAX;
       dpr = Math.min(2, devicePixelRatio || 1); W = cv.clientWidth; H = cv.clientHeight;
       cv.width = Math.max(1, Math.round(W * dpr)); cv.height = Math.max(1, Math.round(H * dpr));
       plotW = Math.max(1, W - GUTTER); plotH = Math.max(1, H - TOP - AXIS);
       // reference labels at true log positions, thinned so none collide; 20 Hz and 20 kHz always kept
       ctx.font = MONO; labels = []; let edge = -Infinity;
-      for (const f of LABEL_FREQS) {
+      for (const f of frequencies()) {
         const text = hzLabel(f), w = ctx.measureText(text).width, left = Math.min(Math.max(xOf(f) * plotW - w / 2, 0), plotW - w);
         if (f === F_MAX) { while (labels.length && labels[labels.length - 1].x + w + 10 > left) labels.pop(); labels.push({ x: left, text }); }
         else if (left > edge + 10) { labels.push({ x: left, text }); edge = left + w; }
@@ -89,7 +94,8 @@ export default function Analyser({ variant = "standard", active = true, expanded
 
     const readoutFor = (n: number) => {
       if (!fields.length) return;
-      if (hover === null) write([`20 Hz – 20 kHz`, `${n} bands · 1/${BANDS_PER_OCTAVE} octave`, "", "", ""]);
+      if (hover === null && native) write([environment.fft.sampleRate ? range(F_MIN, F_MAX) : "Output idle", "40 bands · native", "", "", ""]);
+      else if (hover === null) write([`20 Hz – 20 kHz`, `${n} bands · 1/${BANDS_PER_OCTAVE} octave`, "", "", ""]);
       else { const lo = an.lo[hover], hi = an.hi[hover]; write([hz(Math.sqrt(lo * hi)), range(lo, hi), db(an.level[hover]), engine.peaks ? `peak ${db(an.peak[hover])}` : "", BAND_REGION[bandAt(Math.sqrt(lo * hi))[0]]]); }
     };
 
@@ -126,7 +132,7 @@ export default function Analyser({ variant = "standard", active = true, expanded
       if (hover !== null) { const j = Math.floor(hover / group), x0 = snap(j * bw), x1 = snap((j + 1) * bw - gap), top = y(lv(j, an.level)); ctx.fillStyle = "rgba(255,255,255,.06)"; ctx.fillRect(x0, TOP, x1 - x0, plotH); ctx.fillStyle = "rgba(255,248,236,.45)"; ctx.fillRect(x0, top, x1 - x0, base - top); }
       if (insp > .01) {
         ctx.textBaseline = "top"; ctx.fillStyle = `rgba(255,255,255,${.16 * insp})`;
-        for (const f of LABEL_FREQS) ctx.fillRect(snap(xOf(f) * plotW), base + 2, 1 / dpr, 3);
+        for (const f of frequencies()) ctx.fillRect(snap(xOf(f) * plotW), base + 2, 1 / dpr, 3);
         ctx.fillStyle = `rgba(205,208,212,${.7 * insp})`; for (const l of labels) ctx.fillText(l.text, l.x, base + 8);
       }
       readoutFor(n);
@@ -167,7 +173,7 @@ export default function Analyser({ variant = "standard", active = true, expanded
       }
       if (axes) {
         ctx.textBaseline = "top"; ctx.fillStyle = "rgba(255,255,255,.14)";
-        for (const f of LABEL_FREQS) ctx.fillRect(snap(xOf(f) * plotW), base + 1, 1 / dpr, 3);
+        for (const f of frequencies()) ctx.fillRect(snap(xOf(f) * plotW), base + 1, 1 / dpr, 3);
         ctx.fillStyle = "#62666c"; for (const l of labels) ctx.fillText(l.text, l.x, base + 8);
         ctx.fillText("Hz", plotW + 11, base + 8);
       }
@@ -177,6 +183,7 @@ export default function Analyser({ variant = "standard", active = true, expanded
     const frame = (now: number) => {
       raf = requestAnimationFrame(frame);
       if (!activeRef.current) return; // covered by another view: no analysis, no drawing
+      if (F_MAX !== maxHz) layout();
       engine.tick(now);
       if (field) { // ease the inspection scale in and out
         const dt = lastT ? Math.min(.1, (now - lastT) / 1000) : 0; lastT = now;
@@ -191,17 +198,17 @@ export default function Analyser({ variant = "standard", active = true, expanded
   }, [axes, interactive, variant]);
 
   const togglePeaks = () => { engine.setPeaks(!peaks); setPeaks(!peaks); };
-  const simulated = environment.fft.kind === "simulated";
+  const simulated = !native && environment.fft.kind === "simulated";
   const head = variant !== "edge" && <header className="an-head">
     <span ref={readout} className="an-readout" aria-hidden="true"><b /><span /><span /><span /><em /></span>
     <span className="an-tools">
-      <span className="an-source" title={simulated ? "No audio engine is connected. Bars show a deterministic synthetic signal rendered into FFT bins — not a measurement of this file." : undefined}>{simulated ? `Simulated signal · FFT ${environment.fft.fftSize}` : `Live FFT ${environment.fft.fftSize} · ${khz(environment.fft.sampleRate)}`}</span>
+      <span className="an-source" title={simulated ? "No audio engine is connected. Bars show a deterministic synthetic signal rendered into FFT bins — not a measurement of this file." : undefined}>{simulated ? `Simulated signal · FFT ${environment.fft.fftSize}` : environment.fft.sampleRate ? `Native FFT · ${khz(environment.fft.sampleRate)}` : "Native FFT"}</span>
       <button className={`an-peak ${peaks ? "is-on" : ""}`} onClick={togglePeaks} aria-pressed={peaks}><i aria-hidden="true" />Peak hold</button>
       {onExpand && <button className="an-peak an-expand" onClick={onExpand} aria-expanded={!!expanded}>{expanded ? "Compact" : "Expand"}</button>}
     </span>
   </header>;
   return <section className={`analyser an-${variant}`} aria-label="Spectrum analyser">
     {head}
-    <div ref={plot} className="an-plot" tabIndex={interactive ? 0 : -1} role="img" aria-label={`Frequency spectrum, 20 Hz to 20 kHz, 0 to −60 dB${simulated ? ", simulated signal" : ""}.${interactive ? " Arrow keys inspect bands; Shift+Arrow moves an octave." : ""}`}><canvas ref={canvas} /></div>
+    <div ref={plot} className="an-plot" tabIndex={interactive ? 0 : -1} role="img" aria-label={native ? "Native output spectrum, 40 measured bands. Arrow keys inspect bands." : `Frequency spectrum, 20 Hz to 20 kHz, 0 to −60 dB${simulated ? ", simulated signal" : ""}.${interactive ? " Arrow keys inspect bands; Shift+Arrow moves an octave." : ""}`}><canvas ref={canvas} /></div>
   </section>;
 }

@@ -141,6 +141,10 @@ fn windows_audio_output() -> Result<(), Box<dyn std::error::Error>> {
             assert_eq!(player.position(), paused);
             player.seek_by_seconds(1)?;
             assert!(player.position() >= paused + Duration::from_millis(990));
+            let target = Duration::from_millis(1_625);
+            player.seek_to(target)?;
+            std::thread::sleep(Duration::from_millis(100));
+            assert!(player.position().abs_diff(target) <= Duration::from_millis(1));
             player.resume();
             controls_checked = true;
         }
