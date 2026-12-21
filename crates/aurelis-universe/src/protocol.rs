@@ -4,6 +4,18 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Deserialize)]
 #[serde(tag = "type", rename_all = "camelCase", deny_unknown_fields)]
 pub enum Control {
+    Collection { request: crate::collection::Request },
+    Stop,
+    Rescan,
+    Reopen,
+    AutoAdvance { enabled: bool },
+    Presence { enabled: bool },
+    Journal { offset: usize, revision: u64 },
+    Collect { enabled: bool },
+    ClearHistory { confirmed: bool },
+    Analyse { index: usize },
+    CancelAnalysis,
+    ImportLyrics { index: usize, text: String },
     Play { index: usize },
     Toggle,
     Next,
@@ -12,11 +24,21 @@ pub enum Control {
     Volume { value: f32 },
     Visible { value: bool },
     Acknowledge { frame: u64 },
+    Catalog { offset: usize },
+    Covers { indices: Vec<usize> },
 }
 
 impl Control {
     pub fn validate(&self) -> Result<(), &'static str> {
         match self {
+            Self::ImportLyrics { text, .. }
+                if text.len() > 256 * 1024 || text.trim().is_empty() || text.contains('\0') =>
+            {
+                Err("Choose UTF-8 lyrics up to 256 KiB.")
+            }
+            Self::Collection { request } => request.validate(),
+            Self::ClearHistory { confirmed: false } => Err("Confirmation required."),
+            Self::Covers { indices } if indices.len() > 24 => Err("Too many cover requests."),
             Self::Seek { seconds, .. }
                 if !seconds.is_finite() || !(0.0..=u32::MAX as f64).contains(seconds) =>
             {
@@ -47,6 +69,8 @@ pub struct Song {
     genre: Option<String>,
     year: Option<String>,
     file: String,
+    container: Option<&'static str>,
+    average_kbps: Option<u32>,
     codec: String,
     rate: Option<u32>,
     depth: Option<u16>,
@@ -54,10 +78,55 @@ pub struct Song {
     duration: Option<f64>,
 }
 
-fn clean(s: &str) -> String {
+pub(crate) fn clean(s: &str) -> String {
     s.chars().filter(|c| !c.is_control()).take(512).collect()
 }
 
+/// Only the fields needed to build the discovery index. Queue offsets are
+/// generation-local, whereas the opaque string key survives cached rescans.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Recording {
+    id: String,
+    title: String,
+    artist: Option<String>,
+    album: Option<String>,
+    album_artist: Option<String>,
+    genre: Option<String>,
+    fresh: bool,
+}
+
+impl Recording {
+    pub fn from(app: &DesktopApplication, track: &TrackSummary) -> Self {
+        let tags = app.track_metadata(track.id);
+        Self {
+            id: track.id.to_string(),
+            title: clean(&track.title),
+            artist: tags
+                .and_then(|t| t.artist.as_deref().or(t.album_artist.as_deref()))
+                .map(clean),
+            album: tags.and_then(|t| t.album.as_deref()).map(clean),
+            album_artist: tags.and_then(|t| t.album_artist.as_deref()).map(clean),
+            genre: track.genre.as_deref().map(clean),
+            fresh: app.newly_indexed(track.id),
+        }
+    }
+}
+
+fn container(h: &[u8; 12], codec: &str) -> Option<&'static str> {
+    match &h[..4] {
+        b"fLaC" => Some("FLAC"),
+        b"OggS" => Some("Ogg"),
+        b"RIFF" | b"RF64" if &h[8..] == b"WAVE" => Some("WAV"),
+        b"FORM" if matches!(&h[8..], b"AIFF" | b"AIFC") => Some("AIFF"),
+        _ if &h[4..8] == b"ftyp" => Some("MPEG-4"),
+        _ if codec == "MP3" && (&h[..3] == b"ID3" || h[0] == 255 && h[1] & 224 == 224) => {
+            Some("MP3")
+        }
+        _ if codec == "AAC" && h[0] == 255 && h[1] & 246 == 240 => Some("ADTS"),
+        _ => None,
+    }
+}
 impl Song {
     pub fn from(app: &DesktopApplication, index: usize, t: &TrackSummary) -> Self {
         let tags = app.track_metadata(t.id);
@@ -75,12 +144,34 @@ impl Song {
                 .file_name()
                 .map(|s| clean(&s.to_string_lossy()))
                 .unwrap_or_default(),
+            container: None,
+            average_kbps: None,
             codec: clean(&t.codec),
             rate: t.sample_rate,
             depth: t.bit_depth,
             channels: t.channels,
             duration: t.duration.map(|t| t.as_secs_f64()),
         }
+    }
+
+    // Read only the selected file's short header, never the full catalog.
+    // The average includes container overhead, artwork and tags.
+    pub fn selected(app: &DesktopApplication, index: usize, t: &TrackSummary) -> Self {
+        use std::io::Read;
+        let mut song = Self::from(app, index, t);
+        if let Ok(mut file) = aurelis_app::open_media(&t.path) {
+            if let (Some(seconds), Ok(meta)) = (song.duration, file.metadata())
+                && seconds > 0.0
+                && meta.len() > 0
+            {
+                song.average_kbps = Some((meta.len() as f64 * 0.008 / seconds).round() as u32);
+            }
+            let mut header = [0; 12];
+            if file.read_exact(&mut header).is_ok() {
+                song.container = container(&header, &song.codec);
+            }
+        }
+        song
     }
 
     pub fn search_text(&self) -> String {
@@ -98,11 +189,19 @@ impl Song {
 #[serde(rename_all = "camelCase")]
 pub struct Transport {
     pub index: Option<usize>,
+    pub cursor: Option<usize>,
+    pub queue_length: usize,
+    pub sharing: bool,
+    pub auto_advance: bool,
+    pub revision: u32,
     pub status: &'static str,
     pub elapsed: f64,
     pub duration: Option<f64>,
     pub rate: Option<u32>,
+    pub device: Option<String>,
+    pub channels: Option<usize>,
     pub volume: f32,
+    pub live_ms: Option<u64>,
     pub starts: usize,
     pub artists: usize,
     pub unique: usize,
@@ -110,10 +209,21 @@ pub struct Transport {
 }
 
 impl Transport {
-    pub fn snapshot(app: &DesktopApplication, view: &PlaybackView) -> Self {
+    pub fn snapshot(
+        app: &DesktopApplication,
+        view: &PlaybackView,
+        revision: u32,
+        sharing: bool,
+    ) -> Self {
         let dna = &app.listening_analytics().listening_dna;
+        let output = app.output_configuration();
         Self {
-            index: view.current_queue_index,
+            index: view.current_track_id.and_then(|id| app.track_index(id)),
+            cursor: view.current_queue_index,
+            queue_length: view.queue_track_ids.len(),
+            sharing,
+            auto_advance: app.auto_advance(),
+            revision,
             status: match view.state {
                 DesktopPlaybackState::Playing => "playing",
                 DesktopPlaybackState::Paused => "paused",
@@ -122,8 +232,11 @@ impl Transport {
             },
             elapsed: view.position.as_secs_f64(),
             duration: view.duration.map(|d| d.as_secs_f64()),
-            rate: app.output_rate(),
+            rate: output.as_ref().map(|o| o.spec.sample_rate),
+            device: output.as_ref().and_then(|o| o.device.as_deref()).map(clean),
+            channels: output.as_ref().map(|o| o.spec.channels),
             volume: view.volume,
+            live_ms: app.live_history_ms(),
             starts: dna.play_starts,
             artists: dna.unique_artists,
             unique: dna.unique_tracks,
@@ -140,8 +253,53 @@ pub struct Timed {
 }
 
 #[derive(Serialize)]
+pub struct Entry {
+    seq: usize,
+    key: String,
+    index: Option<usize>,
+    title: String,
+    artist: String,
+    album: String,
+    genre: Option<String>,
+    at: u64,
+    session: Option<aurelis_app::Session>,
+}
+
+#[derive(Serialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum Event {
+    Collection {
+        generation: u32,
+        page: crate::collection::Page,
+    },
+    Privacy {
+        generation: u32,
+        revision: u64,
+        enabled: bool,
+        saving: bool,
+        fault: bool,
+    },
+    Journal {
+        generation: u32,
+        revision: u64,
+        offset: usize,
+        total: usize,
+        rows: Vec<Entry>,
+    },
+    Lab {
+        generation: u32,
+        index: usize,
+        progress: u8,
+        elapsed: u64,
+        cached: bool,
+        report: Option<Box<aurelis_app::laboratory::Report>>,
+        error: Option<&'static str>,
+    },
+    Catalog {
+        generation: u32,
+        offset: usize,
+        rows: Vec<Recording>,
+    },
     Library {
         generation: u32,
         count: usize,
@@ -156,9 +314,7 @@ pub enum Event {
     },
     History {
         generation: u32,
-        artists: Vec<(String, usize)>,
-        genres: Vec<(String, usize)>,
-        tracks: Vec<(String, usize)>,
+        starts: Vec<(usize, u64)>,
     },
     Track {
         generation: u32,
@@ -171,7 +327,11 @@ pub enum Event {
     Spectrum {
         generation: u32,
         frame: u64,
-        bands: Vec<f32>,
+        revision: u32,
+        rate: u32,
+        position: f64,
+        levels: Vec<i16>,
+        features: [f32; 5],
     },
     Artwork {
         generation: u32,
@@ -193,31 +353,42 @@ pub enum Event {
 
 impl Event {
     pub fn history(generation: u32, app: &DesktopApplication) -> Self {
-        let a = app.listening_analytics();
         Self::History {
             generation,
-            artists: a
-                .top_artists
-                .iter()
-                .map(|a| (clean(&a.artist), a.play_count))
-                .collect(),
-            genres: a
-                .listening_dna
-                .genre_distribution
-                .iter()
-                .take(5)
-                .map(|g| (clean(&g.genre), g.play_count))
-                .collect(),
-            tracks: a
-                .top_tracks
-                .iter()
-                .map(|t| {
-                    (
-                        format!("{} · {}", clean(&t.title), clean(&t.artist)),
-                        t.play_count,
-                    )
-                })
-                .collect(),
+            starts: app.indexed_starts().collect(),
+        }
+    }
+
+    pub fn journal(generation: u32, app: &DesktopApplication, offset: usize) -> Self {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let total = app.listening_analytics().total_play_starts;
+        let rows = app
+            .history_rows()
+            .skip(offset)
+            .take(128)
+            .enumerate()
+            .map(|(i, (index, p))| {
+                let mut hash = DefaultHasher::new();
+                p.path.hash(&mut hash);
+                Entry {
+                    seq: offset + i,
+                    key: hash.finish().to_string(),
+                    index,
+                    title: clean(&p.title),
+                    artist: clean(&p.artist),
+                    album: clean(&p.album),
+                    genre: p.genre.as_deref().map(clean),
+                    at: p.played_at_unix_seconds,
+                    session: p.session,
+                }
+            })
+            .collect();
+        Self::Journal {
+            generation,
+            revision: app.history_revision(),
+            offset,
+            total,
+            rows,
         }
     }
     pub fn lyrics(generation: u32, index: usize, lyrics: Option<Lyrics>) -> Self {
@@ -233,7 +404,7 @@ impl Event {
                         segments: l
                             .segments()
                             .iter()
-                            .map(|w| (w.timestamp().as_secs_f64(), w.text().to_owned()))
+                            .map(|w| (l.segment_time(w).as_secs_f64(), w.text().to_owned()))
                             .collect(),
                     });
                 }
@@ -254,6 +425,14 @@ mod tests {
     use super::*;
 
     #[test]
+    fn known_headers_and_unknown_formats_stay_distinct() {
+        assert_eq!(container(b"RIFF1234WAVE", "PCM"), Some("WAV"));
+        assert_eq!(container(b"fLaC12345678", "FLAC"), Some("FLAC"));
+        assert_eq!(container(b"0000ftypM4A ", "ALAC"), Some("MPEG-4"));
+        assert_eq!(container(b"000000000000", "FLAC"), None);
+    }
+
+    #[test]
     fn original_line_and_word_timestamps_survive_ipc() {
         let lyrics = Lyrics::parse_lrc("[00:01.25]<00:01.25>One <00:02.75>two");
         let value = serde_json::to_value(Event::lyrics(8, 2, Some(lyrics))).unwrap();
@@ -269,6 +448,8 @@ mod tests {
             index: 3,
             title: clean("title\n"),
             file: "sample.flac".into(),
+            container: None,
+            average_kbps: None,
             artist: None,
             album: None,
             genre: None,
@@ -290,6 +471,31 @@ mod tests {
         assert!(value["song"].get("path").is_none());
     }
     #[test]
+    fn discovery_contract_uses_opaque_keys_and_no_file_fields() {
+        let event = Event::Catalog {
+            generation: 2,
+            offset: 384,
+            rows: vec![Recording {
+                id: u64::MAX.to_string(),
+                title: clean("東京\n"),
+                artist: None,
+                album: None,
+                album_artist: Some("Artist".into()),
+                genre: None,
+                fresh: false,
+            }],
+        };
+        assert_eq!(
+            serde_json::to_value(event).unwrap(),
+            serde_json::json!({
+                "kind":"catalog", "generation":2, "offset":384,
+                "rows":[{"id":"18446744073709551615", "title":"東京", "artist":null,
+                    "album":null, "albumArtist":"Artist", "genre":null, "fresh":false}]
+            })
+        );
+    }
+
+    #[test]
     fn reject_paths_and_unknown_operations() {
         for bad in [
             r#"{"type":"play","index":2,"path":"bad"}"#,
@@ -300,7 +506,32 @@ mod tests {
         }
     }
     #[test]
+    fn imported_lyrics_are_bounded_text_only() {
+        for text in [" ".to_owned(), "x".repeat(262145), "a\0b".into()] {
+            assert!(Control::ImportLyrics { index: 0, text }.validate().is_err());
+        }
+        assert!(
+            serde_json::from_str::<Control>(
+                r#"{"type":"importLyrics","index":1,"text":"[00:01]X","path":"invalid"}"#
+            )
+            .is_err()
+        );
+    }
+    #[test]
     fn numeric_limits() {
+        assert!(
+            Control::ClearHistory { confirmed: false }
+                .validate()
+                .is_err()
+        );
+        assert!(serde_json::from_str::<Control>(r#"{"type":"clearHistory"}"#).is_err());
+        assert!(
+            Control::Covers {
+                indices: vec![1; 25]
+            }
+            .validate()
+            .is_err()
+        );
         for value in [f32::NAN, -0.1, 1.01] {
             assert!(Control::Volume { value }.validate().is_err());
         }

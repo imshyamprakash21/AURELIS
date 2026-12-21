@@ -12,9 +12,10 @@ use std::{
 
 use aurelis_core::audio::SpectrumSnapshot;
 use aurelis_core::library::{
-    Album, Artist, Artwork, ArtworkCache, ArtworkFormat, ArtworkSource, ListeningAnalytics,
-    ListeningHistory, ListeningPlay, Lyrics, MusicLibrary, Playlist, PlaylistCollection,
-    PlaylistError, PlaylistId, PlaylistTrack, Track, TrackId, TrackQuery, load_lyrics_for_track,
+    Album, Artist, Artwork, ArtworkCache, ArtworkFormat, ArtworkSource, HistoryStore,
+    ListeningAnalytics, ListeningHistory, ListeningPlay, Lyrics, MusicLibrary, Outcome, Playlist,
+    PlaylistCollection, PlaylistError, PlaylistId, PlaylistTrack, Session, Track, TrackId,
+    TrackQuery, load_lyrics_for_track,
 };
 
 use crate::player_controller::{PlaybackControlTarget, PlaybackStatus, PlayerController};
@@ -169,7 +170,7 @@ pub struct PlaybackView {
     pub state: DesktopPlaybackState,
     pub position: Duration,
     pub duration: Option<Duration>,
-    pub queue_track_ids: Vec<TrackId>,
+    pub queue_track_ids: Arc<Vec<TrackId>>,
     pub current_queue_index: Option<usize>,
     pub spectrum: SpectrumSnapshot,
     pub volume: f32,
@@ -191,20 +192,28 @@ struct ScanResult {
     summaries: LibrarySummaries,
     playlists: PlaylistCollection,
     playlist_error: Option<String>,
+    history_store: Option<HistoryStore>,
     listening_history: ListeningHistory,
     listening_history_error: Option<String>,
+}
+
+enum HistoryChange {
+    Start(ListeningPlay),
+    Update(Session),
+    Collect(bool),
+    Clear,
 }
 
 enum ListeningHistoryCommand {
     SelectLibrary {
         epoch: u64,
-        path: PathBuf,
-        history: Option<ListeningHistory>,
+        data: Option<(HistoryStore, ListeningHistory)>,
     },
-    Record {
+    Apply {
         epoch: u64,
-        play: ListeningPlay,
+        change: HistoryChange,
     },
+    Flush(Sender<()>),
 }
 
 struct ListeningHistoryWriteResult {
@@ -250,6 +259,10 @@ pub struct DesktopApplication {
     listening_history_result_rx: Option<Receiver<ListeningHistoryWriteResult>>,
     listening_history_writer_thread: Option<JoinHandle<()>>,
     observed_session_generation: Option<u64>,
+    pending_track: Option<TrackId>,
+    last_saved: Option<u64>,
+    pending_writes: usize,
+    history_revision: u64,
 }
 
 impl DesktopApplication {
@@ -293,11 +306,48 @@ impl DesktopApplication {
             listening_history_result_rx,
             listening_history_writer_thread,
             observed_session_generation: None,
+            pending_track: None,
+            last_saved: None,
+            pending_writes: 0,
+            history_revision: 0,
         }
     }
 
     pub fn tracks(&self) -> &[TrackSummary] {
         &self.tracks
+    }
+
+    pub fn newly_indexed(&self, id: TrackId) -> bool {
+        self.library.newly_indexed(id)
+    }
+
+    /// Distinguishes consecutive starts even at the history limit and within one second.
+    pub fn listening_session(&self) -> Option<u64> {
+        self.observed_session_generation
+    }
+
+    /// Join the bounded local start history to the current scan before IPC.
+    pub fn indexed_starts(&self) -> impl Iterator<Item = (usize, u64)> + '_ {
+        self.listening_history.starts().filter_map(|play| {
+            let track = self.library.get_by_path(&play.path)?;
+            Some((
+                self.library.index_of(track.id())?,
+                play.played_at_unix_seconds,
+            ))
+        })
+    }
+
+    /// Stable only within this library generation. Queue positions are independent.
+    pub fn track_index(&self, id: TrackId) -> Option<usize> {
+        self.library.index_of(id)
+    }
+
+    pub fn playlist_at(&self, index: usize) -> Option<PlaylistSummary> {
+        self.playlists.iter().nth(index).map(PlaylistSummary::from)
+    }
+
+    pub fn playlist_count(&self) -> usize {
+        self.playlists.len()
     }
 
     pub fn track(&self, track_id: TrackId) -> Option<&TrackSummary> {
@@ -532,6 +582,12 @@ impl DesktopApplication {
 
         let root = root.into();
         let worker_root = root.clone();
+        let (flush, flushed) = mpsc::channel();
+        if let Some(writer) = &self.listening_history_writer {
+            let _ = writer.send(ListeningHistoryCommand::Flush(flush));
+        } else {
+            drop(flush);
+        }
         let (result_tx, result_rx) = mpsc::channel();
 
         thread::Builder::new()
@@ -563,11 +619,16 @@ impl DesktopApplication {
                 let summaries = build_library_summaries(&library);
                 let playlist_path = worker_root.join(".aurelis_cache").join("playlists.json");
                 let (playlists, playlist_error) = load_playlists(&playlist_path);
-                let listening_history_path = worker_root
-                    .join(".aurelis_cache")
-                    .join("listening-history.json");
-                let (listening_history, listening_history_error) =
-                    load_listening_history(&listening_history_path);
+                let _ = flushed.recv();
+                let (history_store, listening_history, listening_history_error) =
+                    match open_history(&worker_root) {
+                        Ok((store, history)) => (Some(store), history, None),
+                        Err(e) => (
+                            None,
+                            ListeningHistory::default(),
+                            Some(format!("Could not load listening history: {e}")),
+                        ),
+                    };
                 let _ = result_tx.send(Ok(ScanResult {
                     root: worker_root,
                     library,
@@ -575,6 +636,7 @@ impl DesktopApplication {
                     summaries,
                     playlists,
                     playlist_error,
+                    history_store,
                     listening_history,
                     listening_history_error,
                 }));
@@ -602,16 +664,41 @@ impl DesktopApplication {
             Err(error) => return Some(Err(error)),
         };
 
-        let volume = self.player.volume();
-        if let Err(error) = self.player.shutdown() {
-            return Some(Err(format!(
-                "Could not stop playback before replacing the library: {error}"
-            )));
-        }
-
         let same_library_root = self.library_root.as_deref() == Some(received.root.as_path());
-        self.player = PlayerController::new();
-        self.player.set_volume(volume);
+        let retain_session = same_library_root
+            && matches!(
+                self.player.playback_state(),
+                PlaybackStatus::Playing | PlaybackStatus::Paused
+            );
+        if retain_session {
+            // Never retarget an active queue to unrelated tracks after an index shift.
+            let unchanged = self.player.queue().iter().all(|&id| {
+                self.library
+                    .get(id)
+                    .zip(received.library.get(id))
+                    .is_some_and(|(a, b)| a.path() == b.path())
+            });
+            if !unchanged {
+                return Some(Err(
+                    "Queue identities changed. Stop before rescanning.".into()
+                ));
+            }
+        } else {
+            let volume = self.player.volume();
+            if let Err(error) = self.player.shutdown() {
+                return Some(Err(format!(
+                    "Could not stop playback before replacing the library: {error}"
+                )));
+            }
+            self.observe_history(Outcome::Stopped);
+            let auto_advance = self.player.auto_advance();
+            self.player = PlayerController::new();
+            self.player.set_auto_advance(auto_advance);
+            self.player.set_volume(volume);
+            self.observed_session_generation = None;
+            self.pending_track = None;
+            self.last_saved = None;
+        }
         self.library = received.library;
         self.tracks = received.summaries.tracks;
         self.albums = received.summaries.albums;
@@ -631,33 +718,23 @@ impl DesktopApplication {
             self.listening_history_error = received.listening_history_error;
             self.listening_history_writable = self.listening_history_error.is_none();
         }
-        let history_path = received
-            .root
-            .join(".aurelis_cache")
-            .join("listening-history.json");
-        self.observed_session_generation = None;
-        self.listening_history_epoch = self.listening_history_epoch.wrapping_add(1);
-        if let Some(writer) = &self.listening_history_writer {
-            let history = self
-                .listening_history_writable
-                .then(|| self.listening_history.clone());
-            if writer
-                .send(ListeningHistoryCommand::SelectLibrary {
-                    epoch: self.listening_history_epoch,
-                    path: history_path,
-                    history,
-                })
-                .is_err()
-            {
+        if !same_library_root {
+            self.pending_writes = 0;
+            self.listening_history_epoch = self.listening_history_epoch.wrapping_add(1);
+            let data = received
+                .history_store
+                .map(|store| (store, self.listening_history.clone()));
+            if self.listening_history_writer.as_ref().is_none_or(|writer| {
+                writer
+                    .send(ListeningHistoryCommand::SelectLibrary {
+                        epoch: self.listening_history_epoch,
+                        data,
+                    })
+                    .is_err()
+            }) {
                 self.listening_history_writable = false;
                 self.listening_history_error =
-                    Some("The local listening history writer stopped unexpectedly.".to_owned());
-            }
-        } else {
-            self.listening_history_writable = false;
-            if self.listening_history_error.is_none() {
-                self.listening_history_error =
-                    Some("The local listening history writer is unavailable.".to_owned());
+                    Some("The local listening history writer is unavailable.".into());
             }
         }
         self.artwork_result_rx = None;
@@ -671,61 +748,175 @@ impl DesktopApplication {
     }
 
     fn record_new_playback_session(&mut self) {
-        let generation = self.player.session_generation();
-        if self.observed_session_generation == Some(generation) {
-            return;
-        }
-        self.observed_session_generation = Some(generation);
-
-        let Some(track_id) = self.player.current_track_id() else {
-            return;
-        };
-        self.record_track_start(track_id);
+        self.observe_history(Outcome::Skipped);
     }
 
-    fn record_track_start(&mut self, track_id: TrackId) {
+    // Observe the old engine before looking at the new one. Queue auto-advance
+    // can both finish and replace a source between two desktop polls.
+    fn observe_history(&mut self, stopped: Outcome) {
+        use aurelis_core::audio::PlaybackEndReason;
+        if let Some((duration, reason)) = self.player.take_closed() {
+            self.observe_duration(
+                duration,
+                match reason {
+                    Some(PlaybackEndReason::Completed) => Outcome::Completed,
+                    Some(PlaybackEndReason::Stopped) => stopped,
+                    None => Outcome::Interrupted,
+                },
+            );
+            self.pending_track = None;
+            self.last_saved = None;
+        }
+        let generation = self.player.session_generation();
+        if self.observed_session_generation != Some(generation) {
+            self.observed_session_generation = Some(generation);
+            self.pending_track = self
+                .history_enabled()
+                .then(|| self.player.current_track_id())
+                .flatten();
+        }
+        self.observe_duration(self.player.consumed(), Outcome::Open);
+    }
+
+    fn observe_duration(&mut self, duration: Duration, outcome: Outcome) {
+        let ms = duration.as_millis() as u64;
+        if ms == 0 || !self.history_enabled() {
+            return;
+        }
+        if let Some(track_id) = self.pending_track.take() {
+            self.record_track_start(track_id, Session { ms, outcome });
+            return;
+        }
+        let Some(previous) = self.last_saved else {
+            return;
+        };
+        if outcome == Outcome::Open && ms < previous + 15_000 && self.is_playing() {
+            return;
+        }
+        let update = Session { ms, outcome };
+        if self.listening_history.checkpoint(update) {
+            self.last_saved = Some(ms);
+            self.save_history(HistoryChange::Update(update));
+        }
+    }
+
+    pub fn history_enabled(&self) -> bool {
+        self.listening_history_writable && self.listening_history.collecting()
+    }
+    pub fn history_pending(&self) -> bool {
+        self.pending_writes > 0
+    }
+    pub fn history_revision(&self) -> u64 {
+        self.history_revision
+    }
+
+    pub fn history_rows(&self) -> impl Iterator<Item = (Option<usize>, &ListeningPlay)> {
+        self.listening_history.starts().map(|p| {
+            let index = self
+                .library
+                .get_by_path(&p.path)
+                .and_then(|t| self.library.index_of(t.id()));
+            (index, p)
+        })
+    }
+    pub fn live_history_ms(&self) -> Option<u64> {
+        self.last_saved
+            .map(|ms| ms.max(self.player.consumed().as_millis() as u64))
+    }
+
+    pub fn set_history_enabled(&mut self, enabled: bool) {
+        if !self.listening_history_writable || self.history_enabled() == enabled {
+            return;
+        }
+        if !enabled {
+            self.observe_duration(self.player.consumed(), Outcome::Disabled);
+        }
+        // Enabling mid-song never backfills the private portion of a session.
+        self.pending_track = None;
+        self.last_saved = None;
+        self.listening_history.set_collecting(enabled);
+        self.save_history(HistoryChange::Collect(enabled));
+    }
+
+    pub fn clear_history(&mut self) {
+        if !self.listening_history_writable {
+            return;
+        }
+        self.pending_track = None;
+        self.last_saved = None;
+        self.listening_history.clear();
+        self.listening_analytics = ListeningAnalytics::default();
+        self.save_history(HistoryChange::Clear);
+    }
+
+    fn record_track_start(&mut self, track_id: TrackId, session: Session) {
+        if !self.history_enabled() {
+            return;
+        }
         let Some(track) = self.library.get(track_id) else {
             return;
+        };
+        let tags = track.metadata();
+        // Avoid storing unrelated folder or account labels as artist names.
+        let tag = |v: Option<&str>| {
+            v.map(str::trim)
+                .filter(|v| !v.is_empty())
+                .map(str::to_owned)
         };
         let play = ListeningPlay {
             path: track.path().to_path_buf(),
             title: track.display_title().into_owned(),
-            artist: track.display_artist().into_owned(),
-            album: track.display_album().into_owned(),
-            genre: track.metadata().genre.clone(),
+            artist: tag(tags.artist.as_deref())
+                .or_else(|| tag(tags.album_artist.as_deref()))
+                .unwrap_or_default(),
+            album: tag(tags.album.as_deref()).unwrap_or_default(),
+            genre: tag(tags.genre.as_deref()),
             played_at_unix_seconds: SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .unwrap_or_default()
                 .as_secs(),
+            session: Some(session),
         };
-
         if let Err(error) = self.listening_history.record_play(play.clone()) {
             self.listening_history_error = Some(format!(
                 "Could not record this playback in listening history: {error}"
             ));
             return;
         }
+        self.last_saved = Some(session.ms);
         self.listening_analytics = self.listening_history.analytics(8, 5);
+        self.save_history(HistoryChange::Start(play));
+    }
 
-        if !self.listening_history_writable {
-            return;
-        }
-        let Some(writer) = &self.listening_history_writer else {
-            self.listening_history_writable = false;
-            self.listening_history_error =
-                Some("The local listening history writer is unavailable.".to_owned());
-            return;
-        };
-        if writer
-            .send(ListeningHistoryCommand::Record {
-                epoch: self.listening_history_epoch,
-                play,
+    fn save_history(&mut self, change: HistoryChange) {
+        // Live duration travels in the small transport snapshot. Do not resend
+        // the journal or rebuild Universe weights for periodic checkpoints.
+        if !matches!(
+            &change,
+            HistoryChange::Update(Session {
+                outcome: Outcome::Open,
+                ..
             })
-            .is_err()
+        ) {
+            self.history_revision = self.history_revision.wrapping_add(1);
+        }
+        if self
+            .listening_history_writer
+            .as_ref()
+            .is_some_and(|writer| {
+                writer
+                    .send(ListeningHistoryCommand::Apply {
+                        epoch: self.listening_history_epoch,
+                        change,
+                    })
+                    .is_ok()
+            })
         {
+            self.pending_writes += 1;
+        } else {
             self.listening_history_writable = false;
             self.listening_history_error =
-                Some("The local listening history writer stopped unexpectedly.".to_owned());
+                Some("Local history storage stopped unexpectedly.".into());
         }
     }
 
@@ -737,6 +928,7 @@ impl DesktopApplication {
         loop {
             match result_rx.try_recv() {
                 Ok(result) if result.epoch == self.listening_history_epoch => {
+                    self.pending_writes = self.pending_writes.saturating_sub(1);
                     latest_result = Some(result.result);
                 }
                 Ok(_) => {}
@@ -781,7 +973,7 @@ impl DesktopApplication {
             .poll_playback(&self.library)
             .and_then(Result::err)
             .map(|error| error.to_string());
-        self.record_new_playback_session();
+        self.observe_history(Outcome::Stopped);
         self.poll_listening_history_writer();
         error
     }
@@ -799,6 +991,11 @@ impl DesktopApplication {
 
     pub fn is_playing(&self) -> bool {
         self.player.playback_state() == PlaybackStatus::Playing
+    }
+
+    /// Audio-frame clock for the high-frequency UI channel, without a queue clone.
+    pub fn playback_position(&self) -> Duration {
+        self.player.position()
     }
 
     pub fn playback(&self) -> PlaybackView {
@@ -878,6 +1075,7 @@ impl DesktopApplication {
         match self.player.playback_state() {
             PlaybackStatus::Playing => {
                 self.player.pause();
+                self.observe_history(Outcome::Stopped);
                 Ok(())
             }
             PlaybackStatus::Paused => {
@@ -900,6 +1098,13 @@ impl DesktopApplication {
     /// Set the application-wide output volume for current and future playback.
     pub fn set_volume(&mut self, volume: f32) {
         self.player.set_volume(volume);
+    }
+
+    pub fn auto_advance(&self) -> bool {
+        self.player.auto_advance()
+    }
+    pub fn set_auto_advance(&mut self, enabled: bool) {
+        self.player.set_auto_advance(enabled)
     }
 
     pub fn play_next(&mut self) -> Result<Option<TrackId>, String> {
@@ -928,7 +1133,14 @@ impl DesktopApplication {
     }
 
     pub fn output_rate(&self) -> Option<u32> {
-        self.player.output_rate()
+        self.output_configuration()
+            .map(|output| output.spec.sample_rate)
+    }
+
+    pub fn output_configuration(
+        &self,
+    ) -> Option<aurelis_core::audio::spectrum::OutputConfiguration> {
+        self.player.output_configuration()
     }
 
     /// Get the latest measured frame without cloning the playback queue.
@@ -1167,6 +1379,7 @@ impl Default for DesktopApplication {
 impl Drop for DesktopApplication {
     fn drop(&mut self) {
         let _ = self.player.shutdown();
+        self.observe_history(Outcome::Stopped);
         self.listening_history_writer.take();
         if let Some(writer_thread) = self.listening_history_writer_thread.take() {
             let _ = writer_thread.join();
@@ -1186,34 +1399,43 @@ fn start_listening_history_writer() -> Result<ListeningHistoryWriter, String> {
     let worker = thread::Builder::new()
         .name("aurelis-listening-history".to_owned())
         .spawn(move || {
-            let mut selected_library: Option<(u64, PathBuf, ListeningHistory)> = None;
+            let mut selected_library = None;
+            let mut clear_legacy = false;
             while let Ok(command) = command_rx.recv() {
                 match command {
-                    ListeningHistoryCommand::SelectLibrary {
-                        epoch,
-                        path,
-                        history,
-                    } => {
-                        selected_library = history.map(|history| (epoch, path, history));
+                    ListeningHistoryCommand::Flush(tx) => {
+                        let _ = tx.send(());
                     }
-                    ListeningHistoryCommand::Record { epoch, play } => {
-                        let Some((selected_epoch, path, history)) = selected_library.as_mut()
-                        else {
+                    ListeningHistoryCommand::SelectLibrary { epoch, data } => {
+                        selected_library = data.map(|(store, history)| (epoch, store, history));
+                        clear_legacy = false;
+                    }
+                    ListeningHistoryCommand::Apply { epoch, change } => {
+                        let Some((selected, store, history)) = selected_library.as_mut() else {
                             continue;
                         };
-                        if *selected_epoch != epoch {
+                        if *selected != epoch {
                             continue;
                         }
-
-                        let result = history
-                            .record_play(play)
-                            .and_then(|()| history.save_to_path(path.as_path()))
-                            .map_err(|error| {
-                                format!(
-                                    "Could not save listening history to {}: {error}",
-                                    path.display()
-                                )
-                            });
+                        match change {
+                            HistoryChange::Start(play) => {
+                                history.record_play(play).expect("validated history start");
+                            }
+                            HistoryChange::Update(update) => {
+                                history.checkpoint(update);
+                            }
+                            HistoryChange::Collect(value) => history.set_collecting(value),
+                            HistoryChange::Clear => {
+                                history.clear();
+                                clear_legacy = true;
+                            }
+                        }
+                        let result = store
+                            .save(history, clear_legacy)
+                            .map_err(|e| format!("Could not save listening history: {e}"));
+                        if result.is_ok() {
+                            clear_legacy = false;
+                        }
                         let _ = result_tx.send(ListeningHistoryWriteResult { epoch, result });
                     }
                 }
@@ -1239,17 +1461,14 @@ fn load_playlists(path: &Path) -> (PlaylistCollection, Option<String>) {
     }
 }
 
-fn load_listening_history(path: &Path) -> (ListeningHistory, Option<String>) {
-    match ListeningHistory::load_from_path(path) {
-        Ok(history) => (history, None),
-        Err(error) if error.kind() == ErrorKind::NotFound => (ListeningHistory::default(), None),
-        Err(error) => (
-            ListeningHistory::default(),
-            Some(format!(
-                "Could not load listening history from {}: {error}",
-                path.display()
-            )),
-        ),
+fn open_history(root: &Path) -> std::io::Result<(HistoryStore, ListeningHistory)> {
+    if cfg!(windows) && !cfg!(test) {
+        let dir = std::env::var_os("LOCALAPPDATA")
+            .filter(|v| !v.is_empty())
+            .ok_or_else(|| std::io::Error::other("Local application storage unavailable"))?;
+        HistoryStore::open(root, Some(&PathBuf::from(dir).join("AURELIS/History")))
+    } else {
+        HistoryStore::open(root, None)
     }
 }
 
@@ -1397,7 +1616,7 @@ mod tests {
         assert!(!app.is_scanning());
         assert_eq!(app.library_root(), Some(directory.path()));
         assert_eq!(app.track(id).unwrap().title, "Keep");
-        assert_eq!(app.playback().queue_track_ids, [id]);
+        assert_eq!(app.playback().queue_track_ids.as_slice(), [id]);
         assert!(!missing.exists());
     }
 
@@ -1456,7 +1675,7 @@ mod tests {
             .queue_playlist(playlist_id)
             .expect("queue playlist");
         assert_eq!(
-            application.playback().queue_track_ids,
+            application.playback().queue_track_ids.as_slice(),
             [second.id, first.id]
         );
 
@@ -1562,6 +1781,7 @@ mod tests {
                 album: "Earlier album".to_owned(),
                 genre: None,
                 played_at_unix_seconds: 1_700_000_000,
+                session: None,
             })
             .unwrap();
         saved_history
@@ -1580,9 +1800,25 @@ mod tests {
             "Earlier track"
         );
 
+        // A retained start for a missing file stays in analytics but has no
+        // actionable object in the current discovery catalog.
+        assert_eq!(application.indexed_starts().count(), 0);
         let track_id = application.tracks()[0].id;
-        application.record_track_start(track_id);
+        application.record_track_start(
+            track_id,
+            super::Session {
+                ms: 500,
+                outcome: super::Outcome::Completed,
+            },
+        );
         assert_eq!(application.listening_analytics().total_play_starts, 2);
+        assert_eq!(
+            application
+                .indexed_starts()
+                .map(|(i, _)| i)
+                .collect::<Vec<_>>(),
+            vec![0]
+        );
         let deadline = Instant::now() + std::time::Duration::from_secs(5);
         loop {
             application.poll_listening_history_writer();
@@ -1597,6 +1833,51 @@ mod tests {
             std::thread::yield_now();
         }
         assert_eq!(application.listening_history_storage_error(), None);
+    }
+
+    #[test]
+    fn checkpoints_skip_pause_privacy_and_reopen() {
+        use super::{Duration, Outcome};
+        let root = TemporaryDirectory::new();
+        write_test_wav(&root.path().join("Sample.wav"));
+        let load = || {
+            let mut app = DesktopApplication::new();
+            app.begin_scan(root.path()).unwrap();
+            wait_for_scan(&mut app);
+            app
+        };
+        let mut app = load();
+        app.pending_track = Some(app.tracks[0].id);
+        app.observe_duration(Duration::ZERO, Outcome::Open);
+        assert_eq!(app.history_rows().count(), 0);
+        let measured = Duration::from_millis(350);
+        app.observe_duration(measured, Outcome::Open);
+        for _ in 0..20 {
+            app.observe_duration(measured, Outcome::Open);
+        }
+        app.observe_duration(Duration::from_millis(660), Outcome::Skipped);
+        app.pending_track = Some(app.tracks[0].id);
+        app.observe_duration(Duration::from_secs(3), Outcome::Completed);
+        app.set_history_enabled(false);
+        drop(app);
+        let mut app = load();
+        assert!(!app.history_enabled());
+        let rows: Vec<_> = app
+            .history_rows()
+            .map(|(_, p)| p.session.unwrap())
+            .collect();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].outcome, Outcome::Skipped);
+        assert_eq!(rows[0].ms, 660);
+        assert_eq!(rows[1].outcome, Outcome::Completed);
+        app.set_history_enabled(true);
+        app.observe_duration(Duration::from_secs(400), Outcome::Open);
+        assert_eq!(app.history_rows().count(), 2);
+        app.clear_history();
+        drop(app);
+        let app = load();
+        assert_eq!(app.history_rows().count(), 0);
+        assert!(app.history_enabled());
     }
 
     #[test]
@@ -1615,7 +1896,13 @@ mod tests {
             .expect("start library scan");
         wait_for_scan(&mut application);
         let track_id = application.tracks()[0].id;
-        application.record_track_start(track_id);
+        application.record_track_start(
+            track_id,
+            super::Session {
+                ms: 500,
+                outcome: super::Outcome::Completed,
+            },
+        );
 
         assert!(
             application
@@ -1710,7 +1997,7 @@ mod tests {
             .enqueue_tracks([first, second, third])
             .expect("enqueue tracks");
         assert_eq!(
-            application.playback().queue_track_ids,
+            application.playback().queue_track_ids.as_slice(),
             [first, second, third]
         );
 
@@ -1718,7 +2005,7 @@ mod tests {
             .move_upcoming_track(0, 2)
             .expect("reorder queued tracks");
         assert_eq!(
-            application.playback().queue_track_ids,
+            application.playback().queue_track_ids.as_slice(),
             [second, third, first]
         );
         assert_eq!(

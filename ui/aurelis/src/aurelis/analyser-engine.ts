@@ -1,20 +1,12 @@
 import type { Track } from "./library";
 import { BAND_DEFS, spectralProfile, type BandName, type SpectralProfile } from "./spectrum";
 
-/**
- * Precision spectrum analyser pipeline (Now Playing).
- *
- *   FftSource          linear FFT magnitudes, one value per bin (0 Hz … Nyquist), 1.0 = full-scale sine
- *     → BarAnalyser    log-spaced bar layout · bin aggregation · dB conversion · attack/release · peak hold
- *       → renderer     draws bars only from BarAnalyser.level / .peak (dB)
- *
- * A real implementation (Web Audio AnalyserNode, native decoder tap) only has to implement FftSource.
- */
+import { DISPLAY_MAX, F_MIN, F_MAX, HIGH_BANDS, EXTENDED_COUNT, NATIVE_BAND_COUNT, extended, precisionX, bandEdge, highCount, measurements } from "./measurements";
 export interface FftSource {
   readonly kind: "simulated" | "webaudio" | "native";
   readonly sampleRate: number;
   readonly fftSize: number; // bins = fftSize / 2
-  /** Fill `out` (length fftSize/2) with linear magnitudes for the audio at `time`. */
+  /** Native supplies calibrated band dBFS. Other providers supply linear bins. */
   read(out: Float32Array, time: number): void;
   setTrack?(track: Track): void;
 }
@@ -124,11 +116,23 @@ export class SimulatedFft implements FftSource {
 // ── Bar analyser ──────────────────────────────────────────────────────────────────────────────────
 const native = import.meta.env.MODE === "native";
 export const DB_FLOOR = native ? -72 : -60, DB_CEIL = 0;
-import { F_MIN, F_MAX } from "./spectrum";
-export { F_MIN, F_MAX, setOutputRate } from "./spectrum";
 export const OCTAVES = Math.log2(F_MAX / F_MIN);
-/** Normalized horizontal position of a frequency: log(f / 20) / log(20000 / 20). */
-export const xOf = (hz: number) => Math.log(hz / F_MIN) / Math.log(F_MAX / F_MIN);
+
+// Allow one empty column for each unavailable high band, beyond the measured bars.
+export const axisColumns = () => extended ? EXTENDED_COUNT + HIGH_BANDS.length - highCount : NATIVE_BAND_COUNT;
+export function xOf(hz: number) {
+  if (!extended) return native ? precisionX(hz) : Math.log(hz / F_MIN) / Math.log(DISPLAY_MAX / F_MIN);
+  const logCount = EXTENDED_COUNT - highCount;
+  const logMax = highCount ? HIGH_BANDS[0].low : F_MAX;
+  if (hz <= logMax) return Math.log(hz / F_MIN) / Math.log(logMax / F_MIN) * logCount / axisColumns();
+  if (hz >= DISPLAY_MAX) return 1;
+  if (hz >= F_MAX) return EXTENDED_COUNT / axisColumns();
+  for (let i = logCount; i < EXTENDED_COUNT; i++) {
+    const lo = bandEdge(i, EXTENDED_COUNT), hi = bandEdge(i + 1, EXTENDED_COUNT);
+    if (hz <= hi) return (i + (hz - lo) / (hi - lo)) / axisColumns();
+  }
+  return 1;
+}
 
 /** Ballistics, in seconds. Adjust here. */
 export const TUNING = {
@@ -138,8 +142,9 @@ export const TUNING = {
 };
 
 export class BarAnalyser {
+  floor: number = DB_FLOOR;
   count = 0; sampleRate = 0; fftSize = 0;
-  lo = new Float32Array(0); hi = new Float32Array(0);
+  lo = new Float64Array(0); hi = new Float64Array(0);
   level = new Float32Array(0); peak = new Float32Array(0); // dB
   private kLo = new Int32Array(0); private kHi = new Int32Array(0); private kc = new Float32Array(0);
   private hold = new Float32Array(0); private vel = new Float32Array(0);
@@ -148,39 +153,45 @@ export class BarAnalyser {
     const prev = this.level, prevPeak = this.peak, prevN = this.count;
     this.count = count; this.sampleRate = sampleRate; this.fftSize = fftSize;
     const res = sampleRate / fftSize, bins = fftSize / 2;
-    this.lo = new Float32Array(count); this.hi = new Float32Array(count); this.kLo = new Int32Array(count); this.kHi = new Int32Array(count); this.kc = new Float32Array(count);
-    this.level = new Float32Array(count).fill(DB_FLOOR); this.peak = new Float32Array(count).fill(DB_FLOOR); this.hold = new Float32Array(count); this.vel = new Float32Array(count);
+    this.lo = new Float64Array(count); this.hi = new Float64Array(count); this.kLo = new Int32Array(count); this.kHi = new Int32Array(count); this.kc = new Float32Array(count);
+    this.level = new Float32Array(count).fill(this.floor); this.peak = new Float32Array(count).fill(this.floor); this.hold = new Float32Array(count); this.vel = new Float32Array(count);
     for (let i = 0; i < count; i++) {
-      const lo = F_MIN * Math.pow(F_MAX / F_MIN, i / count), hi = F_MIN * Math.pow(F_MAX / F_MIN, (i + 1) / count);
+      const lo = bandEdge(i, count), hi = bandEdge(i + 1, count);
       this.lo[i] = lo; this.hi[i] = hi; this.kc[i] = Math.sqrt(lo * hi) / res;
       this.kLo[i] = Math.max(1, Math.ceil(lo / res)); this.kHi[i] = Math.min(bins - 1, Math.ceil(hi / res) - 1);
-      if (prevN) { const j = Math.min(prevN - 1, Math.floor((i / count) * prevN)); this.level[i] = prev[j]; this.peak[i] = prevPeak[j]; }
+      if (!native && prevN) { const j = Math.min(prevN - 1, Math.floor((i / count) * prevN)); this.level[i] = prev[j]; this.peak[i] = prevPeak[j]; }
     }
   }
   /** Drop all levels and peaks to the floor (new source / new track). */
-  reset() { this.level.fill(DB_FLOOR); this.peak.fill(DB_FLOOR); this.hold.fill(0); this.vel.fill(0); }
+  reset() { this.level.fill(this.floor); this.peak.fill(this.floor); this.hold.fill(0); this.vel.fill(0); }
   /** Aggregate bins → dB → ballistics. Returns true when everything rests at the floor. */
   update(mags: Float32Array, dt: number, now: number, reduced: boolean, peaks: boolean) {
     const T = TUNING, ka = 1 - Math.exp(-dt / (reduced ? T.reducedAttack : T.attack)), kr = 1 - Math.exp(-dt / (reduced ? T.reducedRelease : T.release));
     const g = reduced ? T.reducedPeakGravity : T.peakGravity; let settled = true;
     for (let i = 0; i < this.count; i++) {
       let m = 0;
+      if (native && !Number.isFinite(mags[i])) {
+        this.level[i] = this.peak[i] = this.floor;
+        this.hold[i] = this.vel[i] = 0;
+        continue;
+      }
       if (native) m = mags[i];
       else if (this.kHi[i] >= this.kLo[i]) { for (let k = this.kLo[i]; k <= this.kHi[i]; k++) if (mags[k] > m) m = mags[k]; }
       else { const c = this.kc[i], a = Math.floor(c), f = c - a; m = (mags[a] ?? 0) * (1 - f) + (mags[a + 1] ?? 0) * f; } // bar narrower than a bin
-      const db = native ? DB_FLOOR * (1 - m) : m > 1e-7 ? Math.min(DB_CEIL, Math.max(DB_FLOOR, 20 * Math.log10(m))) : DB_FLOOR;
-      const v = this.level[i] = native ? db : this.level[i] + (db - this.level[i]) * (db > this.level[i] ? ka : kr);
-      if (v - DB_FLOOR > .05) settled = false;
+      const db = native ? Math.max(this.floor, Math.min(DB_CEIL, m)) : m > 1e-7 ? Math.min(DB_CEIL, Math.max(this.floor, 20 * Math.log10(m))) : this.floor;
+      const v = this.level[i] = this.level[i] + (db - this.level[i]) * (db > this.level[i] ? ka : kr);
+      if (v - this.floor > .05) settled = false;
       if (!peaks) { this.peak[i] = v; continue; }
-      if (v >= this.peak[i]) { this.peak[i] = v; this.hold[i] = now + T.peakHold; this.vel[i] = 0; }
+      const top = native ? Math.max(v, Math.min(0, measurements.peaks[(extended ? NATIVE_BAND_COUNT : 0) + i])) : v;
+      if (top >= this.peak[i]) { this.peak[i] = top; this.hold[i] = now + T.peakHold; this.vel[i] = 0; }
       else if (now > this.hold[i]) { this.vel[i] += g * dt; this.peak[i] = Math.max(v, this.peak[i] - this.vel[i] * dt); }
-      if (this.peak[i] - DB_FLOOR > .05) settled = false;
+      if (this.peak[i] - this.floor > .05) settled = false;
     }
     return settled;
   }
 }
 
 export const BAND_LABEL: Record<BandName, string> = { subBass: "Sub Bass", bass: "Bass", lowMid: "Low Mid", mid: "Mid", upperMid: "Upper Mid", presence: "Presence", brilliance: "Brilliance" };
-/** Explanatory acoustic regions for the analyser readout (not a replacement for the 120 bands). */
+/** Explanatory acoustic regions for the analyser readout (not a replacement for the individual bands). */
 export const BAND_REGION: Record<BandName, string> = { subBass: "Sub-bass", bass: "Bass", lowMid: "Low mids", mid: "Mids", upperMid: "Upper mids", presence: "Presence", brilliance: "Brilliance" };
 export const bandAt = (hz: number) => BAND_DEFS.find(([, lo, hi]) => hz >= lo && hz < hi) ?? BAND_DEFS[BAND_DEFS.length - 1];

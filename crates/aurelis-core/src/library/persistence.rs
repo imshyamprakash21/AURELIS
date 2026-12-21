@@ -76,7 +76,8 @@ pub(super) fn scan_directory_cached(library: &mut MusicLibrary, root: &Path) -> 
     let disk_cache = read_index(&index_path)
         .ok()
         .filter(|tracks| tracks.iter().all(|track| track.path.starts_with(root)));
-    let mut index_changed = disk_cache.is_none();
+    let had_index = disk_cache.is_some();
+    let mut index_changed = !had_index;
     let cached_tracks = disk_cache.unwrap_or_else(|| {
         library
             .tracks
@@ -196,6 +197,7 @@ pub(super) fn scan_directory_cached(library: &mut MusicLibrary, root: &Path) -> 
     // Move the validated records into the library after serialization so a scan
     // never needs a second copy of all the track metadata.
     *library = MusicLibrary::new();
+    library.previous_index_max = had_index.then_some(max_id);
     library.next_id = next_id;
     library.tracks.reserve(index.tracks.len());
     for track in index.tracks {
@@ -386,6 +388,26 @@ mod tests {
             Some(Duration::new(31, 123_000_000))
         );
         assert_eq!(tracks_checksum(&decoded.tracks).unwrap(), decoded.checksum);
+    }
+
+    #[test]
+    fn fresh_tracks_require_a_baseline_and_keep_identity_across_reordering() {
+        let dir = TestDirectory::new();
+        let older = dir.path().join("z.wav");
+        let newer = dir.path().join("a.wav");
+        let mut lib = MusicLibrary::new();
+        write_wav(&older, 44_100, 8);
+        lib.scan_directory_cached(dir.path());
+        let id = lib.get_by_path(&older).unwrap().id();
+        assert!(!lib.newly_indexed(id));
+        write_wav(&newer, 44_100, 8);
+        lib.scan_directory_cached(dir.path());
+        let new_id = lib.get_by_path(&newer).unwrap().id();
+        assert!(lib.newly_indexed(new_id));
+        assert_eq!(lib.get_by_path(&older).unwrap().id(), id);
+        assert!(!lib.newly_indexed(id));
+        lib.scan_directory_cached(dir.path());
+        assert!(!lib.newly_indexed(new_id));
     }
 
     #[test]

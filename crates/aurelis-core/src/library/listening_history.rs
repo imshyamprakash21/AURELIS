@@ -6,11 +6,29 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 
-const HISTORY_VERSION: u32 = 1;
+const HISTORY_VERSION: u32 = 2;
 const MAX_HISTORY_ENTRIES: usize = 4_096;
 const MAX_HISTORY_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_PATH_BYTES: usize = 4_096;
 const MAX_TEXT_BYTES: usize = 1_024;
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Outcome {
+    Open,
+    Completed,
+    Skipped,
+    Stopped,
+    Interrupted,
+    Disabled,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Session {
+    pub ms: u64,
+    pub outcome: Outcome,
+}
 
 /// One real playback start, identified by its local track path.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -29,6 +47,9 @@ pub struct ListeningPlay {
     pub genre: Option<String>,
     /// Unix time in seconds when playback started.
     pub played_at_unix_seconds: u64,
+    /// Absent for legacy starts. Never reconstruct a duration from track length.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<Session>,
 }
 
 /// Aggregated play count for a track.
@@ -98,6 +119,7 @@ pub struct ListeningAnalytics {
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct ListeningHistory {
     entries: VecDeque<ListeningPlay>,
+    disabled: bool,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -105,6 +127,8 @@ pub struct ListeningHistory {
 struct StoredHistory<T = VecDeque<ListeningPlay>> {
     version: u32,
     entries: T,
+    #[serde(default)]
+    disabled: bool,
 }
 
 impl ListeningHistory {
@@ -118,9 +142,39 @@ impl ListeningHistory {
         Ok(())
     }
 
+    pub fn collecting(&self) -> bool {
+        !self.disabled
+    }
+
+    pub fn set_collecting(&mut self, enabled: bool) {
+        self.disabled = !enabled;
+    }
+
+    pub fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    /// Only mutate the single in-flight row. Updates carry cumulative duration,
+    /// making repeated delivery idempotent even across a pause or seek.
+    pub fn checkpoint(&mut self, update: Session) -> bool {
+        let Some(previous) = self.entries.back_mut().and_then(|p| p.session.as_mut()) else {
+            return false;
+        };
+        if previous.outcome != Outcome::Open || previous.ms > update.ms || *previous == update {
+            return false;
+        }
+        *previous = update;
+        true
+    }
+
     /// Number of playback starts retained in this history.
     pub fn len(&self) -> usize {
         self.entries.len()
+    }
+
+    /// Retained playback starts, oldest first. No inferred listening time.
+    pub fn starts(&self) -> impl Iterator<Item = &ListeningPlay> {
+        self.entries.iter()
     }
 
     /// Whether the history contains no playback starts.
@@ -265,24 +319,47 @@ impl ListeningHistory {
             "listening history exceeds the size limit",
         )?;
 
-        let stored: StoredHistory = serde_json::from_slice(&bytes)
+        Self::decode(&bytes)
+    }
+
+    fn decode(bytes: &[u8]) -> io::Result<Self> {
+        let mut stored: StoredHistory = serde_json::from_slice(bytes)
             .map_err(|error| invalid_data(&format!("invalid listening history: {error}")))?;
-        if stored.version != HISTORY_VERSION || stored.entries.len() > MAX_HISTORY_ENTRIES {
+        if !(1..=HISTORY_VERSION).contains(&stored.version)
+            || stored.entries.len() > MAX_HISTORY_ENTRIES
+        {
             return Err(invalid_data(
                 "listening history version or entry count is invalid",
             ));
         }
-        for play in &stored.entries {
+        if stored.version == 1
+            && (stored.disabled || stored.entries.iter().any(|p| p.session.is_some()))
+        {
+            return Err(invalid_data(
+                "unexpected session information in version one",
+            ));
+        }
+        for play in &mut stored.entries {
             validate_play(play)?;
+            if let Some(s) = play.session.as_mut()
+                && s.outcome == Outcome::Open
+            {
+                s.outcome = Outcome::Interrupted;
+            }
         }
 
         Ok(Self {
             entries: stored.entries,
+            disabled: stored.disabled,
         })
     }
 
     /// Save the history atomically as a bounded JSON file.
     pub fn save_to_path(&self, path: impl AsRef<Path>) -> io::Result<()> {
+        crate::local_file::save_atomically(path.as_ref(), &self.encode()?)
+    }
+
+    fn encode(&self) -> io::Result<Vec<u8>> {
         if self.entries.len() > MAX_HISTORY_ENTRIES {
             return Err(invalid_data("listening history contains too many entries"));
         }
@@ -293,6 +370,7 @@ impl ListeningHistory {
         let stored = StoredHistory {
             version: HISTORY_VERSION,
             entries: &self.entries,
+            disabled: self.disabled,
         };
         let bytes = serde_json::to_vec(&stored).map_err(|error| {
             invalid_data(&format!("could not encode listening history: {error}"))
@@ -301,7 +379,95 @@ impl ListeningHistory {
             return Err(invalid_data("listening history exceeds the size limit"));
         }
 
-        crate::local_file::save_atomically(path.as_ref(), &bytes)
+        Ok(bytes)
+    }
+}
+
+/// Windows keeps new history outside potentially synced music folders.
+/// Import the old file read-only. A confirmed clear also empties the old copy.
+/// A lock and expected byte digest reject competing or stale writers.
+#[derive(Clone, Debug)]
+pub struct HistoryStore {
+    path: PathBuf,
+    legacy: PathBuf,
+    expected: Option<blake3::Hash>,
+}
+
+impl HistoryStore {
+    pub fn open(root: &Path, private: Option<&Path>) -> io::Result<(Self, ListeningHistory)> {
+        let legacy = root.join(".aurelis_cache/listening-history.json");
+        let path = if let Some(base) = private {
+            let canonical = root.canonicalize()?;
+            let key = blake3::hash(canonical.as_os_str().as_encoded_bytes());
+            base.join(key.to_hex().as_str())
+                .join("listening-history.json")
+        } else {
+            legacy.clone()
+        };
+        let bytes = Self::read(&path)?;
+        let expected = bytes.as_deref().map(blake3::hash);
+        let source = if bytes.is_none() && path != legacy {
+            Self::read(&legacy)?
+        } else {
+            bytes
+        };
+        let history = source
+            .as_deref()
+            .map(ListeningHistory::decode)
+            .transpose()?
+            .unwrap_or_default();
+        Ok((
+            Self {
+                path,
+                legacy,
+                expected,
+            },
+            history,
+        ))
+    }
+
+    fn read(path: &Path) -> io::Result<Option<Vec<u8>>> {
+        match crate::local_file::read_limited(path, MAX_HISTORY_BYTES, "history exceeds size limit")
+        {
+            Ok(b) => Ok(Some(b)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    pub fn save(&mut self, history: &ListeningHistory, clear_legacy: bool) -> io::Result<()> {
+        let dir = self.path.parent().unwrap();
+        std::fs::create_dir_all(dir)?;
+        if !dir.symlink_metadata()?.is_dir() {
+            return Err(invalid_data("invalid history folder"));
+        }
+        let lock_path = dir.join("listening-history.lock");
+        if lock_path.symlink_metadata().is_ok_and(|m| !m.is_file()) {
+            return Err(invalid_data("invalid lock file"));
+        }
+        let lock = std::fs::File::options()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(lock_path)?;
+        lock.try_lock()
+            .map_err(|_| io::Error::other("another history writer is active"))?;
+        if Self::read(&self.path)?.as_deref().map(blake3::hash) != self.expected {
+            return Err(invalid_data(
+                "history changed externally, reopen the folder",
+            ));
+        }
+        if clear_legacy
+            && self.path != self.legacy
+            && let Some(bytes) = Self::read(&self.legacy)?
+        {
+            ListeningHistory::decode(&bytes)?;
+            ListeningHistory::default().save_to_path(&self.legacy)?;
+        }
+        let bytes = history.encode()?;
+        crate::local_file::save_atomically(&self.path, &bytes)?;
+        self.expected = Some(blake3::hash(&bytes));
+        Ok(())
     }
 }
 
@@ -379,6 +545,7 @@ mod tests {
             album: "Album".to_owned(),
             genre: None,
             played_at_unix_seconds: time,
+            session: None,
         }
     }
 
@@ -489,6 +656,50 @@ mod tests {
         assert_eq!(history.analytics(1, 1).listening_dna.genre_tagged_starts, 0);
     }
 
+    #[test]
+    fn private_migration_preserves_unknowns_and_rejects_stale_writes() {
+        use super::{HistoryStore, Outcome, Session};
+        let root = TemporaryDirectory::new();
+        let private = TemporaryDirectory::new();
+        let legacy = root.path().join(".aurelis_cache/listening-history.json");
+        fs::create_dir_all(legacy.parent().unwrap()).unwrap();
+        let old=br#"{"version":1,"entries":[{"path":"a.flac","title":"Old","artist":"Artist","album":"Album","played_at_unix_seconds":1}]}"#;
+        fs::write(&legacy, old).unwrap();
+        let open = || HistoryStore::open(root.path(), Some(private.path())).unwrap();
+        let (mut store, mut h) = open();
+        let (mut stale, prior) = open();
+        assert_eq!(h.starts().next().unwrap().session, None);
+        let mut p = play("b.flac", "B", "Artist", 2);
+        p.session = Some(Session {
+            ms: 250,
+            outcome: Outcome::Open,
+        });
+        h.record_play(p).unwrap();
+        let update = Session {
+            ms: 12000,
+            outcome: Outcome::Open,
+        };
+        assert!(h.checkpoint(update));
+        assert!(!h.checkpoint(update));
+        store.save(&h, false).unwrap();
+        assert!(stale.save(&prior, false).is_err());
+        assert_eq!(fs::read(&legacy).unwrap(), old);
+        let (_, loaded) = open();
+        assert_eq!(loaded.len(), 2);
+        assert_eq!(
+            loaded.starts().last().unwrap().session.unwrap(),
+            Session {
+                ms: 12000,
+                outcome: Outcome::Interrupted
+            }
+        );
+        h.clear();
+        h.set_collecting(false);
+        store.save(&h, true).unwrap();
+        let (_, loaded) = open();
+        assert!(!loaded.collecting() && loaded.is_empty());
+        assert!(ListeningHistory::load_from_path(legacy).unwrap().is_empty());
+    }
     #[test]
     fn history_discards_the_oldest_entries_after_its_retention_limit() {
         let mut history = ListeningHistory::default();

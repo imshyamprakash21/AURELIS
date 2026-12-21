@@ -29,6 +29,7 @@ const engine = {
   ox: 0, oy: 0, mx: 0, my: 0, pmx: 0, pmy: 0,
   // The library as a deep field: three depth layers, each star with its own slow drift vector.
   stars: (() => { const out: { x: number; y: number; z: number; size: number; alpha: number; vx: number; vy: number; tw: number; ts: number }[] = [];
+    if (import.meta.env.MODE === "native") return out;
     const layers = [{ n: 2800, z: .18, size: .55, a: [.05, .2] }, { n: 560, z: .5, size: .9, a: [.14, .36] }, { n: 90, z: 1, size: 1.3, a: [.28, .55] }];
     // Low-frequency "dust" field: distant stars are partly veiled by darkness, so the sky has structure instead of uniform noise.
     const veil = (x: number, y: number) => { const v = Math.sin(x * 5.1 + 1.3) * Math.cos(y * 4.3 - .7) + Math.sin(x * 11.7 - y * 9.1) * .5; return .35 + .65 * Math.min(1, Math.max(0, (v + 1.2) / 2.4)); };
@@ -88,6 +89,14 @@ const lockupSide = (x: number, y: number, rad: number, w: number, h: number, sel
 const pointerAt = (e: React.PointerEvent<HTMLElement>) => { const r = e.currentTarget.getBoundingClientRect(); engine.ptr = { x: Math.max(-1, Math.min(1, (e.clientX - r.left) / r.width * 2 - 1)), y: Math.max(-1, Math.min(1, (e.clientY - r.top) / r.height * 2 - 1)) }; };
 const setHover = (key: string | null, el?: Element | null) => { document.querySelectorAll(".is-hover").forEach((n) => n.classList.remove("is-hover")); engine.hoverKey = key; if (key && el) el.classList.add("is-hover"); };
 const unHover = (key: string) => { if (engine.hoverKey === key) setHover(null); };
+// Both renderers share the approved approach, light sweep and pointer parallax.
+export const approach = {
+  paintHover, hoverEase, pointerAt, setHover, unHover,
+  retain(keys: Set<string>) {
+    for (const key of engine.hov.keys()) if (!keys.has(key)) engine.hov.delete(key);
+    if (engine.hoverKey && !keys.has(engine.hoverKey)) setHover(null);
+  },
+};
 const initials = (name: string) => name.split(" ").map((p) => p[0]).join("");
 
 function buildSystem(center: Track, tracks: Track[]): Planet[] {

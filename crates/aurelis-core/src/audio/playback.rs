@@ -14,7 +14,7 @@ use super::{
     channel_converter::AudioChannelConverter,
     decoder_stream::AudioDecoder,
     metadata::AudioMetadata,
-    output::{AudioOutput, OUTPUT_STALL_TIMEOUT},
+    output::{AudioOutput, OUTPUT_STALL_TIMEOUT, PUSH_RETRY_DELAY},
     resampler::AudioResampler,
     spectrum::{SpectrumShared, SpectrumSnapshot},
     types::AudioSpec,
@@ -50,6 +50,28 @@ enum WorkerCommand {
     Shutdown,
 }
 
+/// The callback only increments the existing position counter. Account for
+/// *both* position replacements (requested and decoder-confirmed) off-thread.
+/// swap linearizes each reset with any simultaneous callback increment.
+#[derive(Default)]
+struct FrameClock {
+    position: Arc<AtomicU64>,
+    adjustment: Mutex<u64>,
+}
+
+impl FrameClock {
+    fn reposition(&self, target: u64) {
+        let mut offset = self.adjustment.lock().unwrap_or_else(|e| e.into_inner());
+        let previous = self.position.swap(target, Ordering::Relaxed);
+        *offset = offset.wrapping_add(previous).wrapping_sub(target);
+    }
+
+    fn consumed(&self) -> u64 {
+        let offset = self.adjustment.lock().unwrap_or_else(|e| e.into_inner());
+        offset.wrapping_add(self.position.load(Ordering::Relaxed))
+    }
+}
+
 struct PlaybackWorker {
     command_tx: mpsc::Sender<WorkerCommand>,
     result_rx: Mutex<mpsc::Receiver<WorkerResult>>,
@@ -59,7 +81,7 @@ struct PlaybackWorker {
 impl PlaybackWorker {
     fn start(
         path: String,
-        played_frames: Arc<AtomicU64>,
+        played_frames: Arc<FrameClock>,
         pending_seek: Arc<Mutex<Option<Duration>>>,
         spectrum: Arc<SpectrumShared>,
         volume: Arc<AtomicU32>,
@@ -168,7 +190,7 @@ pub struct PlaybackEngine {
 
     worker: Option<PlaybackWorker>,
 
-    played_frames: Arc<AtomicU64>,
+    played_frames: Arc<FrameClock>,
 
     pending_seek: Arc<Mutex<Option<Duration>>>,
 
@@ -206,7 +228,7 @@ impl PlaybackEngine {
 
             worker: None,
 
-            played_frames: Arc::new(AtomicU64::new(0)),
+            played_frames: Arc::new(FrameClock::default()),
 
             pending_seek: Arc::new(Mutex::new(None)),
 
@@ -226,7 +248,7 @@ impl PlaybackEngine {
 
     /// Current position based on complete frames consumed by the output callback.
     pub fn position(&self) -> Duration {
-        let frames = self.played_frames.load(Ordering::Relaxed);
+        let frames = self.played_frames.position.load(Ordering::Relaxed);
         let position = frames_to_duration(frames, self.output_spec.sample_rate);
 
         self.metadata
@@ -234,8 +256,20 @@ impl PlaybackEngine {
             .map_or(position, |duration| position.min(duration))
     }
 
+    /// Rendered audio time, independent of seeks, pauses, underrun silence and gain.
+    pub fn consumed_duration(&self) -> Duration {
+        frames_to_duration(self.played_frames.consumed(), self.output_spec.sample_rate)
+    }
+
     pub fn metadata(&self) -> &AudioMetadata {
         &self.metadata
+    }
+
+    pub fn output_configuration(&self) -> Option<super::spectrum::OutputConfiguration> {
+        if !matches!(self.state, PlaybackState::Playing | PlaybackState::Paused) {
+            return None;
+        }
+        self.spectrum.output.lock().ok()?.clone()
     }
 
     /// Read the latest real-time spectrum derived from output PCM samples.
@@ -304,8 +338,13 @@ impl PlaybackEngine {
         // Finish a previous asynchronous stop before reusing shared playback state.
         self.worker = None;
         take_pending_seek(&self.pending_seek);
-        self.played_frames.store(0, Ordering::Relaxed);
+        self.played_frames = Arc::new(FrameClock::default());
         self.spectrum.clear();
+        *self
+            .spectrum
+            .output
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
 
         let worker = PlaybackWorker::start(
             self.path.clone(),
@@ -424,6 +463,7 @@ impl PlaybackEngine {
                 .pending_seek
                 .lock()
                 .map_err(|_| "Pending seek lock poisoned")?;
+            self.spectrum.clear();
             *pending_seek = Some(target);
         }
 
@@ -435,10 +475,8 @@ impl PlaybackEngine {
             return Err(error);
         }
 
-        self.played_frames.store(
-            duration_to_frames(target, self.output_spec.sample_rate),
-            Ordering::Relaxed,
-        );
+        self.played_frames
+            .reposition(duration_to_frames(target, self.output_spec.sample_rate));
 
         Ok(())
     }
@@ -502,7 +540,7 @@ impl Drop for PlaybackEngine {
 fn run_playback_pipeline(
     path: &str,
     command_rx: &mpsc::Receiver<WorkerCommand>,
-    played_frames: Arc<AtomicU64>,
+    played_frames: Arc<FrameClock>,
     pending_seek: Arc<Mutex<Option<Duration>>>,
     spectrum: Arc<SpectrumShared>,
     volume: Arc<AtomicU32>,
@@ -511,7 +549,7 @@ fn run_playback_pipeline(
 
     let output = AudioOutput::open_with_spectrum(
         decoder.spec(),
-        Arc::clone(&played_frames),
+        Arc::clone(&played_frames.position),
         spectrum,
         volume,
     )?;
@@ -530,217 +568,132 @@ fn run_playback_pipeline(
         None
     };
 
-    'playback: loop {
-        'decode: loop {
-            match command_rx.try_recv() {
-                Ok(WorkerCommand::Pause) => {
-                    output.pause()?;
-                    let mut seeked_while_paused = false;
+    let buffer = output.ring_buffer();
+    let mut samples = Vec::new();
+    let mut written = 0;
+    // Once the decoder reaches EOF, track the samples still draining to the device.
+    let mut draining = None;
+    let mut last_progress = Instant::now();
+    let mut wait = Duration::ZERO;
 
-                    loop {
-                        match command_rx.recv()? {
-                            WorkerCommand::Resume => {
-                                output.resume()?;
-
-                                if seeked_while_paused {
-                                    continue 'playback;
-                                }
-
-                                break;
-                            }
-
-                            WorkerCommand::Seek => {
-                                if let Some(target) = take_pending_seek(&pending_seek) {
-                                    apply_seek(
-                                        target,
-                                        &mut decoder,
-                                        &output,
-                                        channel_conversion,
-                                        channel_output_spec,
-                                        resampler.as_mut(),
-                                        &played_frames,
-                                    )?;
-
-                                    seeked_while_paused = true;
-                                }
-                            }
-
-                            WorkerCommand::Stop | WorkerCommand::Shutdown => {
-                                output.stop()?;
-
-                                return Ok(WorkerPipelineResult::Stopped);
-                            }
-
-                            WorkerCommand::Pause => {}
-                        }
-                    }
-                }
-
-                Ok(WorkerCommand::Stop | WorkerCommand::Shutdown) => {
-                    output.stop()?;
-
-                    return Ok(WorkerPipelineResult::Stopped);
-                }
-
-                Ok(WorkerCommand::Resume) => {
-                    output.resume()?;
-                }
-
-                Ok(WorkerCommand::Seek) => {
-                    if let Some(target) = take_pending_seek(&pending_seek) {
-                        apply_seek(
-                            target,
-                            &mut decoder,
-                            &output,
-                            channel_conversion,
-                            channel_output_spec,
-                            resampler.as_mut(),
-                            &played_frames,
-                        )?;
-                    } else {
-                        continue 'decode;
-                    }
-                }
-
-                Err(mpsc::TryRecvError::Empty) => {}
-
-                Err(mpsc::TryRecvError::Disconnected) => {
-                    output.stop()?;
-
-                    return Ok(WorkerPipelineResult::Stopped);
-                }
+    loop {
+        // A full ring can take a whole decoder block to free up. Wait on the
+        // command channel so transport controls can interrupt even a partial write.
+        let command = next_command(command_rx, output.is_playing(), wait);
+        wait = Duration::ZERO;
+        match command {
+            Some(WorkerCommand::Pause) => {
+                output.pause()?;
+                continue;
             }
-
-            let chunk = match decode_next_output_chunk(
-                &mut decoder,
-                channel_conversion,
-                channel_output_spec,
-                resampler.as_mut(),
-            )? {
-                Some(chunk) => chunk,
-
-                None => break,
-            };
-
-            if !chunk.samples.is_empty() {
-                output.try_push_samples(&chunk.samples)?;
-            }
-        }
-
-        if let Some(resampler) = resampler.as_mut() {
-            let tail = resampler.flush()?;
-
-            if !tail.samples.is_empty() {
-                output.try_push_samples(&tail.samples)?;
-            }
-        }
-
-        let mut remaining = output.pending_samples();
-        let mut last_progress = Instant::now();
-        while remaining > 0 {
-            match command_rx.try_recv() {
-                Ok(WorkerCommand::Pause) => {
-                    output.pause()?;
-                    let mut seeked_while_paused = false;
-
-                    loop {
-                        match command_rx.recv()? {
-                            WorkerCommand::Resume => {
-                                output.resume()?;
-
-                                if seeked_while_paused {
-                                    continue 'playback;
-                                }
-
-                                last_progress = Instant::now();
-                                break;
-                            }
-
-                            WorkerCommand::Seek => {
-                                if let Some(target) = take_pending_seek(&pending_seek) {
-                                    apply_seek(
-                                        target,
-                                        &mut decoder,
-                                        &output,
-                                        channel_conversion,
-                                        channel_output_spec,
-                                        resampler.as_mut(),
-                                        &played_frames,
-                                    )?;
-
-                                    seeked_while_paused = true;
-                                }
-                            }
-
-                            WorkerCommand::Stop | WorkerCommand::Shutdown => {
-                                output.stop()?;
-
-                                return Ok(WorkerPipelineResult::Stopped);
-                            }
-
-                            WorkerCommand::Pause => {}
-                        }
-                    }
-                }
-
-                Ok(WorkerCommand::Stop | WorkerCommand::Shutdown) => {
-                    output.stop()?;
-
-                    return Ok(WorkerPipelineResult::Stopped);
-                }
-
-                Ok(WorkerCommand::Resume) => {
-                    output.resume()?;
-                }
-
-                Ok(WorkerCommand::Seek) => {
-                    if let Some(target) = take_pending_seek(&pending_seek) {
-                        apply_seek(
-                            target,
-                            &mut decoder,
-                            &output,
-                            channel_conversion,
-                            channel_output_spec,
-                            resampler.as_mut(),
-                            &played_frames,
-                        )?;
-
-                        continue 'playback;
-                    }
-                }
-
-                Err(mpsc::TryRecvError::Empty) => {}
-
-                Err(mpsc::TryRecvError::Disconnected) => {
-                    output.stop()?;
-
-                    return Ok(WorkerPipelineResult::Stopped);
-                }
-            }
-
-            if output.needs_rebuild() {
-                return Err("Audio device changed. Stream needs rebuilding.".into());
-            }
-
-            thread::sleep(Duration::from_millis(10));
-            let pending = output.pending_samples();
-            if pending < remaining {
+            Some(WorkerCommand::Resume) => {
+                output.resume()?;
                 last_progress = Instant::now();
-            } else if last_progress.elapsed() >= OUTPUT_STALL_TIMEOUT {
-                return Err("Audio output stalled while finishing the track".into());
+                continue;
             }
-            remaining = pending;
+            Some(WorkerCommand::Stop | WorkerCommand::Shutdown) => {
+                output.stop()?;
+                return Ok(WorkerPipelineResult::Stopped);
+            }
+            Some(WorkerCommand::Seek) => {
+                if let Some(target) = take_pending_seek(&pending_seek) {
+                    apply_seek(
+                        target,
+                        &mut decoder,
+                        &output,
+                        channel_conversion,
+                        channel_output_spec,
+                        resampler.as_mut(),
+                        &played_frames,
+                    )?;
+                    // The seek primed the ring with new audio. Discard only the
+                    // unwritten part of the old chunk, even when seeking paused.
+                    samples.clear();
+                    written = 0;
+                    draining = None;
+                }
+                continue;
+            }
+            None => {}
         }
-
-        thread::sleep(Duration::from_millis(50));
 
         if output.needs_rebuild() {
             return Err("Audio device changed. Stream needs rebuilding.".into());
         }
 
-        output.stop()?;
+        if written == samples.len() && draining.is_none() {
+            samples = match decode_next_output_chunk(
+                &mut decoder,
+                channel_conversion,
+                channel_output_spec,
+                resampler.as_mut(),
+            )? {
+                Some(chunk) => chunk.samples,
+                None => {
+                    draining = Some(output.pending_samples());
+                    match resampler.as_mut() {
+                        Some(resampler) => resampler.flush()?.samples,
+                        None => Vec::new(),
+                    }
+                }
+            };
+            written = 0;
+            last_progress = Instant::now();
+        }
 
-        return Ok(WorkerPipelineResult::Completed);
+        if written < samples.len() {
+            let pushed = buffer.push(&samples[written..]);
+            if pushed > 0 {
+                written += pushed;
+                last_progress = Instant::now();
+            } else if last_progress.elapsed() >= OUTPUT_STALL_TIMEOUT {
+                return Err("Audio output stopped consuming samples".into());
+            }
+            if written < samples.len() {
+                wait = PUSH_RETRY_DELAY;
+            }
+        } else if let Some(previous_pending) = draining {
+            let pending = output.pending_samples();
+            if pending != previous_pending {
+                last_progress = Instant::now();
+                draining = Some(pending);
+            }
+            if pending == 0 {
+                // Allow the last callback's frames to play, still servicing controls.
+                wait = Duration::from_millis(50).saturating_sub(last_progress.elapsed());
+                if wait.is_zero() {
+                    output.stop()?;
+                    return Ok(WorkerPipelineResult::Completed);
+                }
+            } else if last_progress.elapsed() >= OUTPUT_STALL_TIMEOUT {
+                return Err("Audio output stalled while finishing the track".into());
+            } else {
+                wait = Duration::from_millis(10);
+            }
+        }
+    }
+}
+
+/// Block while paused, wake on commands during backpressure, and poll during decoding.
+fn next_command(
+    rx: &mpsc::Receiver<WorkerCommand>,
+    playing: bool,
+    wait: Duration,
+) -> Option<WorkerCommand> {
+    if !playing {
+        return Some(rx.recv().unwrap_or(WorkerCommand::Shutdown));
+    }
+    if wait.is_zero() {
+        return match rx.try_recv() {
+            Ok(command) => Some(command),
+            Err(mpsc::TryRecvError::Empty) => None,
+            Err(mpsc::TryRecvError::Disconnected) => Some(WorkerCommand::Shutdown),
+        };
+    }
+    match rx.recv_timeout(wait) {
+        Ok(command) => Some(command),
+        Err(mpsc::RecvTimeoutError::Timeout) => None,
+        Err(mpsc::RecvTimeoutError::Disconnected) => Some(WorkerCommand::Shutdown),
     }
 }
 
@@ -751,7 +704,7 @@ fn apply_seek(
     channel_conversion: bool,
     channel_output_spec: AudioSpec,
     resampler: Option<&mut AudioResampler>,
-    played_frames: &AtomicU64,
+    played_frames: &FrameClock,
 ) -> Result<(), Box<dyn Error>> {
     let resume_after_seek = output.is_playing();
     output.pause()?;
@@ -765,10 +718,7 @@ fn apply_seek(
         resampler.reset();
     }
 
-    played_frames.store(
-        duration_to_frames(actual, output.spec().sample_rate),
-        Ordering::Relaxed,
-    );
+    played_frames.reposition(duration_to_frames(actual, output.spec().sample_rate));
 
     if let Some(pcm) =
         decode_next_output_chunk(decoder, channel_conversion, channel_output_spec, resampler)?
@@ -851,6 +801,21 @@ fn frames_to_duration(frames: u64, sample_rate: u32) -> Duration {
 mod seek_tests {
     use super::{seek_target, take_pending_seek};
     use std::{sync::Mutex, time::Duration};
+
+    #[test]
+    fn rendered_clock_ignores_coalesced_seeks_and_counts_replayed_frames() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let clock = super::FrameClock::default();
+        clock.position.fetch_add(48000, Relaxed);
+        clock.reposition(9_600_000);
+        clock.reposition(48_000_000);
+        clock.position.fetch_add(64, Relaxed);
+        clock.reposition(47_999_999);
+        assert_eq!(clock.consumed(), 48064);
+        clock.reposition(0);
+        clock.position.fetch_add(96000, Relaxed);
+        assert_eq!(clock.consumed(), 144064);
+    }
 
     #[test]
     fn seek_backward_clamps_to_zero() {

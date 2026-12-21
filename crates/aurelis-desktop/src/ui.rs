@@ -2342,10 +2342,8 @@ impl AurelisDesktop {
                                     let text = if is_current { text.strong() } else { text };
                                     ui.add(egui::Label::new(text).wrap())
                                 } else {
-                                    let current_segment = current_synced_lyric_segment_index(
-                                        line.segments(),
-                                        position,
-                                    );
+                                    let current_segment =
+                                        current_synced_lyric_segment_index(line, position);
                                     let mut job = egui::text::LayoutJob::default();
                                     for (segment_index, segment) in
                                         line.segments().iter().enumerate()
@@ -3069,15 +3067,12 @@ fn current_synced_lyric_index(
 }
 
 fn current_synced_lyric_segment_index(
-    segments: &[aurelis_app::SyncedLyricSegment],
+    line: &aurelis_app::SyncedLyricLine,
     position: Duration,
 ) -> Option<usize> {
-    segments
-        .iter()
-        .enumerate()
-        .filter(|(_, segment)| segment.timestamp() <= position)
-        .max_by_key(|(_, segment)| segment.timestamp())
-        .map(|(index, _)| index)
+    line.segments()
+        .partition_point(|segment| line.segment_time(segment) <= position)
+        .checked_sub(1)
 }
 
 fn sample_artwork_pixels(image: &image::RgbaImage) -> Vec<[u8; 4]> {
@@ -3273,24 +3268,29 @@ mod lyric_sync_tests {
 
     #[test]
     fn follows_enhanced_lyric_segments_using_the_playback_position() {
-        let lyrics = Lyrics::parse_lrc("[00:01.00]<00:01.25>First <00:01.75>second");
-        let segments = lyrics.synced_lines().unwrap()[0].segments();
+        let lyrics = Lyrics::parse_lrc("[00:01.00][00:07.00]<00:01.25>First <00:01.75>second");
+        let lines = lyrics.synced_lines().unwrap();
+        let line = &lines[0];
 
         assert_eq!(
-            current_synced_lyric_segment_index(segments, Duration::from_millis(1_249)),
+            current_synced_lyric_segment_index(line, Duration::from_millis(1_249)),
             None
         );
         assert_eq!(
-            current_synced_lyric_segment_index(segments, Duration::from_millis(1_250)),
+            current_synced_lyric_segment_index(line, Duration::from_millis(1_250)),
             Some(0)
         );
         assert_eq!(
-            current_synced_lyric_segment_index(segments, Duration::from_millis(1_749)),
+            current_synced_lyric_segment_index(line, Duration::from_millis(1_749)),
             Some(0)
         );
         assert_eq!(
-            current_synced_lyric_segment_index(segments, Duration::from_millis(1_750)),
+            current_synced_lyric_segment_index(line, Duration::from_millis(1_750)),
             Some(1)
+        );
+        assert_eq!(
+            current_synced_lyric_segment_index(&lines[1], Duration::from_millis(7_250)),
+            Some(0)
         );
     }
 }

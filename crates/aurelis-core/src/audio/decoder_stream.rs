@@ -1,5 +1,4 @@
 use std::collections::VecDeque;
-use std::fs::File;
 use std::path::{Path, PathBuf};
 
 use symphonia::core::audio::SampleBuffer;
@@ -7,7 +6,6 @@ use symphonia::core::codecs::{Decoder, DecoderOptions};
 use symphonia::core::errors::Error;
 use symphonia::core::formats::{FormatOptions, FormatReader, SeekMode, SeekTo};
 use symphonia::core::io::MediaSourceStream;
-use symphonia::core::meta::MetadataOptions;
 use symphonia::core::probe::Hint;
 use symphonia::core::units::{Time, TimeBase};
 use symphonia::default::{get_codecs, get_probe};
@@ -59,7 +57,7 @@ impl AudioDecoder {
 
         let path = path.as_ref().to_path_buf();
 
-        let file = File::open(&path)?;
+        let file = super::open_media(&path)?;
 
         let media_source = MediaSourceStream::new(Box::new(file), Default::default());
 
@@ -69,7 +67,7 @@ impl AudioDecoder {
             &hint,
             media_source,
             &FormatOptions::default(),
-            &MetadataOptions::default(),
+            &super::probe_limits(),
         )?;
 
         let mut format = probed.format;

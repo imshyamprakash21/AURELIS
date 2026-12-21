@@ -1,7 +1,7 @@
-use std::{error::Error, fmt, io, path::Path, time::Duration};
+use std::{error::Error, fmt, io, path::Path, sync::Arc, time::Duration};
 
 use aurelis_core::{
-    audio::{PlaybackEndReason, PlaybackEngine, SpectrumSnapshot},
+    audio::{PlaybackEndReason, PlaybackEngine, SpectrumSnapshot, spectrum::OutputConfiguration},
     library::{MusicLibrary, Track, TrackId},
 };
 
@@ -19,7 +19,7 @@ pub(crate) enum PlaybackStatus {
 /// Read-only copy of the queue state at a point in time.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct QueueSnapshot {
-    track_ids: Vec<TrackId>,
+    track_ids: Arc<Vec<TrackId>>,
     current_index: Option<usize>,
 }
 
@@ -87,7 +87,7 @@ impl PlaybackSnapshot {
         &self.queue
     }
 
-    pub(crate) fn into_queue_track_ids(self) -> Vec<TrackId> {
+    pub(crate) fn into_queue_track_ids(self) -> Arc<Vec<TrackId>> {
         self.queue.track_ids
     }
 }
@@ -100,8 +100,11 @@ pub(crate) trait PlaybackControlTarget {
     fn stop(&mut self);
     fn seek_by_seconds(&mut self, offset_seconds: i64) -> AppResult<()>;
     fn position(&self) -> Duration;
+    fn consumed_duration(&self) -> Duration {
+        Duration::ZERO
+    }
     fn seek_to(&mut self, position: Duration) -> AppResult<()>;
-    fn output_rate(&self) -> Option<u32> {
+    fn output_configuration(&self) -> Option<OutputConfiguration> {
         None
     }
     fn total_duration(&self) -> Option<Duration>;
@@ -179,12 +182,16 @@ impl PlaybackControlTarget for PlaybackEngine {
         PlaybackEngine::seek_to(self, position)
     }
 
-    fn output_rate(&self) -> Option<u32> {
-        Some(self.output_spec().sample_rate)
+    fn output_configuration(&self) -> Option<OutputConfiguration> {
+        PlaybackEngine::output_configuration(self)
     }
 
     fn position(&self) -> Duration {
         PlaybackEngine::position(self)
+    }
+
+    fn consumed_duration(&self) -> Duration {
+        PlaybackEngine::consumed_duration(self)
     }
 
     fn total_duration(&self) -> Option<Duration> {
@@ -232,7 +239,7 @@ impl PlaybackFactory for AudioEngineFactory {
 
 #[derive(Debug, Default)]
 struct PlaybackQueue {
-    entries: Vec<TrackId>,
+    entries: Arc<Vec<TrackId>>,
     current_index: Option<usize>,
 }
 
@@ -265,7 +272,7 @@ impl PlaybackQueue {
         if index < self.upcoming_start() || index >= self.entries.len() {
             return None;
         }
-        Some(self.entries.remove(index))
+        Some(Arc::make_mut(&mut self.entries).remove(index))
     }
 
     fn move_upcoming(&mut self, from: usize, to: usize) -> bool {
@@ -278,8 +285,8 @@ impl PlaybackQueue {
             return false;
         }
         if from != to {
-            let track_id = self.entries.remove(from);
-            self.entries.insert(to, track_id);
+            let track_id = Arc::make_mut(&mut self.entries).remove(from);
+            Arc::make_mut(&mut self.entries).insert(to, track_id);
         }
         true
     }
@@ -287,10 +294,10 @@ impl PlaybackQueue {
     fn clear_upcoming(&mut self) -> usize {
         let previous_len = self.entries.len();
         if let Some(current_index) = self.current_index {
-            self.entries
+            Arc::make_mut(&mut self.entries)
                 .truncate(current_index.saturating_add(1).min(previous_len));
         } else {
-            self.entries.clear();
+            Arc::make_mut(&mut self.entries).clear();
         }
         previous_len - self.entries.len()
     }
@@ -299,20 +306,20 @@ impl PlaybackQueue {
         if let Some(index) = existing_index {
             self.current_index = Some(index);
         } else if self.entries.is_empty() {
-            self.entries.push(track_id);
+            Arc::make_mut(&mut self.entries).push(track_id);
             self.current_index = Some(0);
         } else if let Some(current_index) = self.current_index {
-            self.entries.truncate(current_index + 1);
-            self.entries.push(track_id);
+            Arc::make_mut(&mut self.entries).truncate(current_index + 1);
+            Arc::make_mut(&mut self.entries).push(track_id);
             self.current_index = Some(self.entries.len() - 1);
         } else {
-            self.entries.insert(0, track_id);
+            Arc::make_mut(&mut self.entries).insert(0, track_id);
             self.current_index = Some(0);
         }
     }
 
     fn clear(&mut self) {
-        self.entries.clear();
+        Arc::make_mut(&mut self.entries).clear();
         self.current_index = None;
     }
 }
@@ -347,7 +354,9 @@ pub(crate) struct PlayerController {
     engine: Option<Box<dyn PlaybackControlTarget>>,
     session: PlaybackSession,
     volume: f32,
+    auto_advance: bool,
     session_generation: u64,
+    closed: Option<(Duration, Option<PlaybackEndReason>)>,
 }
 
 impl PlayerController {
@@ -361,8 +370,20 @@ impl PlayerController {
             engine: None,
             session: PlaybackSession::default(),
             volume: 1.0,
+            auto_advance: true,
             session_generation: 0,
+            closed: None,
         }
+    }
+
+    pub(crate) fn take_closed(&mut self) -> Option<(Duration, Option<PlaybackEndReason>)> {
+        self.closed.take()
+    }
+
+    pub(crate) fn consumed(&self) -> Duration {
+        self.engine
+            .as_ref()
+            .map_or(Duration::ZERO, |s| s.consumed_duration())
     }
 
     /// Changes after each successfully started playback session, including a
@@ -394,6 +415,13 @@ impl PlayerController {
             .map_or_else(SpectrumSnapshot::default, |engine| {
                 engine.spectrum_snapshot()
             })
+    }
+
+    pub(crate) fn set_auto_advance(&mut self, enabled: bool) {
+        self.auto_advance = enabled;
+    }
+    pub(crate) fn auto_advance(&self) -> bool {
+        self.auto_advance
     }
 
     pub(crate) fn volume(&self) -> f32 {
@@ -432,7 +460,7 @@ impl PlayerController {
     /// Return an owned queue view so callers cannot mutate the controller.
     pub(crate) fn queue_snapshot(&self) -> QueueSnapshot {
         QueueSnapshot {
-            track_ids: self.queue().to_vec(),
+            track_ids: self.session.queue.entries.clone(),
             current_index: self.session.queue.current_index,
         }
     }
@@ -484,11 +512,11 @@ impl PlayerController {
                 .current_track_id
                 .filter(|id| library.get(*id).is_some())
         {
-            self.session.queue.entries.push(current);
+            Arc::make_mut(&mut self.session.queue.entries).push(current);
             self.session.queue.current_index = Some(0);
         }
 
-        self.session.queue.entries.extend(track_ids);
+        Arc::make_mut(&mut self.session.queue.entries).extend(track_ids);
         Ok(())
     }
 
@@ -540,6 +568,9 @@ impl PlayerController {
             let session = self.engine.as_mut()?;
             (session.poll(None), session.position())
         };
+        if let Some(outcome) = &result {
+            self.closed = Some((self.consumed(), outcome.as_ref().ok().copied()));
+        }
         match result {
             None => None,
             Some(Err(error)) => {
@@ -559,6 +590,9 @@ impl PlayerController {
                 self.engine = None;
                 self.session.state = PlaybackStatus::Finished;
 
+                if !self.auto_advance {
+                    return Some(Ok(PlaybackEndReason::Completed));
+                }
                 let Some(index) = self.session.queue.next_index() else {
                     return Some(Ok(PlaybackEndReason::Completed));
                 };
@@ -628,7 +662,9 @@ impl PlayerController {
         if let Some(mut session) = self.engine.take() {
             self.session.last_position = session.position();
             session.stop();
-            session.wait().map_err(PlayerControllerError::Playback)?;
+            let result = session.wait();
+            self.closed = Some((session.consumed_duration(), result.as_ref().ok().copied()));
+            result.map_err(PlayerControllerError::Playback)?;
         }
         Ok(())
     }
@@ -684,8 +720,10 @@ impl PlaybackControlTarget for PlayerController {
             .seek_to(position)
     }
 
-    fn output_rate(&self) -> Option<u32> {
-        self.engine.as_ref().and_then(|engine| engine.output_rate())
+    fn output_configuration(&self) -> Option<OutputConfiguration> {
+        self.engine
+            .as_ref()
+            .and_then(|engine| engine.output_configuration())
     }
 
     fn position(&self) -> Duration {
@@ -1091,20 +1129,20 @@ mod tests {
     fn queue_edits_only_affect_upcoming_entries_and_keep_the_active_cursor() {
         let (_, first, second, third) = test_library();
         let mut queue = PlaybackQueue {
-            entries: vec![first, second, third],
+            entries: Arc::new(vec![first, second, third]),
             current_index: Some(0),
         };
 
         assert!(queue.move_upcoming(1, 2));
-        assert_eq!(queue.entries, [first, third, second]);
+        assert_eq!(queue.entries.as_slice(), [first, third, second]);
         assert_eq!(queue.current_index, Some(0));
         assert_eq!(queue.next_index(), Some(1));
         assert!(!queue.move_upcoming(0, 1));
         assert_eq!(queue.remove_upcoming(0), None);
         assert_eq!(queue.remove_upcoming(2), Some(second));
-        assert_eq!(queue.entries, [first, third]);
+        assert_eq!(queue.entries.as_slice(), [first, third]);
         assert_eq!(queue.clear_upcoming(), 1);
-        assert_eq!(queue.entries, [first]);
+        assert_eq!(queue.entries.as_slice(), [first]);
         assert_eq!(queue.current_index, Some(0));
     }
 
@@ -1112,12 +1150,12 @@ mod tests {
     fn queue_edits_work_before_playback_starts() {
         let (_, first, second, third) = test_library();
         let mut queue = PlaybackQueue {
-            entries: vec![first, second, third],
+            entries: Arc::new(vec![first, second, third]),
             current_index: None,
         };
 
         assert!(queue.move_upcoming(0, 2));
-        assert_eq!(queue.entries, [second, third, first]);
+        assert_eq!(queue.entries.as_slice(), [second, third, first]);
         assert_eq!(queue.remove_upcoming(1), Some(third));
         assert_eq!(queue.clear_upcoming(), 2);
         assert!(queue.entries.is_empty());
@@ -1336,6 +1374,31 @@ mod tests {
         assert_eq!(controller.next(&library).unwrap(), None);
         assert_eq!(controller.playback_state(), PlaybackStatus::Playing);
         assert!(controller.snapshot(&library).queue().is_empty());
+    }
+
+    #[test]
+    fn auto_advance_can_stop_without_erasing_the_queue() {
+        let (library, first, second, _) = test_library();
+        let factory = FakeFactory::default();
+        let mut controller = controller(&factory);
+        controller.set_auto_advance(false);
+        controller.play_track(&library, first).unwrap();
+        controller.enqueue(&library, second).unwrap();
+        let snapshot = controller.queue_snapshot();
+        assert!(Arc::ptr_eq(
+            &snapshot.track_ids,
+            &controller.queue_snapshot().track_ids
+        ));
+        mark_completed(&factory, 0);
+        assert!(matches!(
+            controller.poll_playback(&library),
+            Some(Ok(PlaybackEndReason::Completed))
+        ));
+        assert_eq!(controller.playback_state(), PlaybackStatus::Finished);
+        assert_eq!(controller.current_track_id(), Some(first));
+        assert_eq!(controller.queue(), &[first, second]);
+        controller.clear_upcoming_queue();
+        assert_eq!(snapshot.track_ids(), &[first, second]);
     }
 
     #[test]

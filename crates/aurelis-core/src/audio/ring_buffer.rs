@@ -61,18 +61,19 @@ impl AudioRingBuffer {
         self.push_samples(input.iter().copied())
     }
 
-    /// Downmix interleaved output frames and publish them to a mono analysis
-    /// ring with one atomic index update. Returns the number of frames copied.
-    pub(crate) fn push_mono_downmix(&self, input: &[f32], channels: usize) -> usize {
+    /// Copy complete left/right pairs for the metering worker. Duplicate
+    /// mono. Additional output channels remain untouched in the audio path.
+    pub(crate) fn push_stereo(&self, input: &[f32], channels: usize) -> usize {
         if channels == 0 {
             return 0;
         }
-
+        let frames = (input.len() / channels).min(self.available_space() / 2);
+        if channels == 2 {
+            return self.push(&input[..frames * 2]) / 2;
+        }
         self.push_samples(
-            input
-                .chunks_exact(channels)
-                .map(|frame| frame.iter().sum::<f32>() / channels as f32),
-        )
+            (0..frames * 2).map(|i| input[i / 2 * channels + (i % 2).min(channels - 1)]),
+        ) / 2
     }
 
     // A batch spans at most two contiguous slices, even across a wrap.
@@ -169,23 +170,20 @@ mod tests {
     }
 
     #[test]
-    fn mono_downmix_publishes_interleaved_frames_in_order() {
-        let rb = AudioRingBuffer::new(8);
-        let stereo = [0.25, 0.75, -0.25, -0.75];
-
-        assert_eq!(rb.push_mono_downmix(&stereo, 2), 2);
-        let mut output = [0.0; 2];
-        assert_eq!(rb.pop(&mut output), 2);
-        assert_eq!(output, [0.5, -0.5]);
+    fn stereo_tap_preserves_pairs_across_channel_formats() {
+        let rb = AudioRingBuffer::new(7);
+        assert_eq!(rb.push_stereo(&[0.1, 0.2], 1), 2);
+        assert_eq!(rb.push_stereo(&[0.3, 0.4, 0.5], 3), 1);
+        let mut out = [0.; 6];
+        assert_eq!(rb.pop(&mut out), 6);
+        assert_eq!(out, [0.1, 0.1, 0.2, 0.2, 0.3, 0.4]);
     }
 
     #[test]
-    fn mono_downmix_drops_frames_when_the_analysis_ring_is_full() {
+    fn analysis_overflow_does_not_split_pairs() {
         let rb = AudioRingBuffer::new(4);
-        let stereo = [0.1, 0.3, 0.2, 0.4, 0.3, 0.5, 0.4, 0.6];
-
-        assert_eq!(rb.push_mono_downmix(&stereo, 2), 3);
-        assert_eq!(rb.len(), 3);
+        assert_eq!(rb.push_stereo(&[1.; 6], 2), 1);
+        assert_eq!(rb.len(), 2);
     }
 
     #[test]

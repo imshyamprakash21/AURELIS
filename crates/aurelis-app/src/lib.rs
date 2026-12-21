@@ -15,10 +15,10 @@ pub use application::desktop::{
     DesktopPlaybackState, FolderSummary, GenreSummary, LibraryScanSummary, LibrarySearchResults,
     PlaybackView, PlaylistSummary, PlaylistTrackSummary, TrackSummary,
 };
-pub use aurelis_core::audio::{SPECTRUM_BAND_COUNT, SpectrumSnapshot};
+pub use aurelis_core::audio::{SPECTRUM_BAND_COUNT, SpectrumSnapshot, laboratory, open_media};
 pub use aurelis_core::library::{
-    ArtworkVisual, ListeningAnalytics, ListeningDNA, ListeningPlay, Lyrics, PlaylistId,
-    SyncedLyricLine, SyncedLyricSegment, TrackId, TrackPlayCount,
+    ArtworkVisual, ListeningAnalytics, ListeningDNA, ListeningPlay, Lyrics, Outcome, PlaylistId,
+    Session, SyncedLyricLine, SyncedLyricSegment, TrackId, TrackPlayCount,
 };
 
 /// Run the existing command-line interface.

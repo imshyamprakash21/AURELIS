@@ -1,5 +1,7 @@
 # Rust build artifacts
 /target/
+# Private installers and verified rollback snapshots survive cargo clean.
+/private-builds/
 /AURELIS.exe
 
 # IDE settings

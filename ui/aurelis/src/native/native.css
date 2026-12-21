@@ -48,3 +48,9 @@
 .native-ranking .an-name { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .native-error { position: fixed; z-index: 100; bottom: 24px; left: 50%; transform: translateX(-50%); background: #231f20; color: #eedcce; font-size: 13px; padding: 14px 20px; }
 .native-error button { background: none; border: 0; margin-left: 18px; color: #e9c3a0; }
+.native .an-readout { gap: 4px 12px; }
+.native .an-head { column-gap: 12px; }
+.native .an-tools { gap: 14px; }
+.native .player-meta { column-gap: 28px; }
+.native .player-meta dl { column-gap: clamp(14px, 1.4cqw, 24px); }
+.native .player-meta dd { max-width: clamp(128px, 14cqw, 250px); }

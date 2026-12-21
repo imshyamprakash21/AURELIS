@@ -17,6 +17,7 @@ fn parent(path: &Path) -> io::Result<&Path> {
 // Do not follow a pre-existing link in place of the cache directory or file.
 // These path checks do not lock out concurrent filesystem changes.
 fn check_location(path: &Path) -> io::Result<()> {
+    check_ancestors(path)?;
     if !fs::symlink_metadata(parent(path)?)?.is_dir() {
         return Err(io::Error::other("expected a regular storage directory"));
     }
@@ -27,9 +28,39 @@ fn check_location(path: &Path) -> io::Result<()> {
     }
 }
 
-pub(crate) fn read_limited(path: &Path, limit: u64, message: &str) -> io::Result<Vec<u8>> {
+// Ignore the empty component of a relative path. Reject a directory replaced
+// with a symlink or Windows junction after discovery, including above a sidecar.
+fn check_ancestors(path: &Path) -> io::Result<()> {
+    for dir in path
+        .ancestors()
+        .skip(1)
+        .filter(|p| !p.as_os_str().is_empty())
+    {
+        if fs::symlink_metadata(dir)?.is_symlink() {
+            return Err(io::Error::other("linked media directory"));
+        }
+    }
+    Ok(())
+}
+pub(crate) fn open_media(path: &Path) -> io::Result<File> {
     check_location(path)?;
-    let file = File::open(path)?;
+    let mut options = File::options();
+    options.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // FILE_FLAG_OPEN_REPARSE_POINT. Check the opened handle before use.
+        options.custom_flags(0x0020_0000);
+    }
+    let f = options.open(path)?;
+    if !f.metadata()?.is_file() {
+        return Err(io::Error::other("expected regular media"));
+    }
+    Ok(f)
+}
+
+pub(crate) fn read_limited(path: &Path, limit: u64, message: &str) -> io::Result<Vec<u8>> {
+    let file = open_media(path)?;
     let too_large = || io::Error::new(io::ErrorKind::InvalidData, message.to_owned());
     let size = file.metadata()?.len();
     if size > limit {

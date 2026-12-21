@@ -1,5 +1,4 @@
 use std::error::Error;
-use std::fs::File;
 use std::path::Path;
 use std::time::Duration;
 
@@ -10,6 +9,47 @@ use symphonia::core::{
     probe::Hint,
 };
 use symphonia::default::get_probe;
+
+/// Read text lyrics on demand, outside the index and audio threads. ID3
+/// usually precedes the container. MP4 and Vorbis comments live inside it.
+pub(crate) fn embedded_lyrics(path: &Path) -> Option<String> {
+    let stream =
+        MediaSourceStream::new(Box::new(super::open_media(path).ok()?), Default::default());
+    let mut probed = get_probe()
+        .format(
+            &Hint::new(),
+            stream,
+            &Default::default(),
+            &super::probe_limits(),
+        )
+        .ok()?;
+    let extract = |revision: &symphonia::core::meta::MetadataRevision| {
+        revision.tags().iter().find_map(|tag| {
+            let Value::String(text) = &tag.value else {
+                return None;
+            };
+            if text.len() > 256 * 1024 || text.trim().is_empty() {
+                return None;
+            }
+            (tag.std_key == Some(StandardTagKey::Lyrics)
+                || [
+                    "USLT",
+                    "LYRICS",
+                    "UNSYNCEDLYRICS",
+                    "UNSYNCED LYRICS",
+                    "©lyr",
+                ]
+                .iter()
+                .any(|key| tag.key.eq_ignore_ascii_case(key)))
+            .then(|| text.to_string())
+        })
+    };
+    probed
+        .metadata
+        .get()
+        .and_then(|m| m.current().and_then(extract))
+        .or_else(|| probed.format.metadata().current().and_then(extract))
+}
 
 /// Universal metadata object used throughout AURELIS.
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
@@ -41,6 +81,15 @@ impl AudioMetadata {
     /// Strip control characters and trim imported display tags.
     pub(crate) fn normalize(&mut self) {
         self.codec.retain(|ch| !ch.is_control());
+        // Refresh identifiers stored by older scanners without re-reading files.
+        if let Some(id) = self
+            .codec
+            .strip_prefix("Unknown (CodecType(")
+            .and_then(|s| s.strip_suffix("))"))
+            && id.parse::<u32>().is_ok()
+        {
+            self.codec = codec_name_from_debug(&format!("CodecType({id})"));
+        }
         normalize_optional_text(&mut self.title);
         normalize_optional_text(&mut self.artist);
         normalize_optional_text(&mut self.album);
@@ -53,7 +102,7 @@ impl AudioMetadata {
     pub fn from_file<P: AsRef<Path>>(path: P) -> Result<Self, Box<dyn Error>> {
         let path = path.as_ref();
 
-        let file = File::open(path)?;
+        let file = super::open_media(path)?;
 
         let mss = MediaSourceStream::new(Box::new(file), Default::default());
 
@@ -63,7 +112,7 @@ impl AudioMetadata {
             hint.with_extension(ext);
         }
 
-        let probed = get_probe().format(&hint, mss, &Default::default(), &Default::default())?;
+        let probed = get_probe().format(&hint, mss, &Default::default(), &super::probe_limits())?;
 
         // IMPORTANT:
         // metadata() requires &mut self.
@@ -215,8 +264,10 @@ fn codec_name_from_debug(debug: &str) -> String {
         // FLAC
         Some(8192) => "FLAC".to_string(),
 
-        // WAV / PCM
-        Some(264) => "PCM".to_string(),
+        Some(8195) => "ALAC".to_string(),
+        Some(4101) => "Opus".to_string(),
+        // Symphonia 0.5 PCM integer and floating-point variants.
+        Some(0x100..=0x123) => "PCM".to_string(),
 
         // Unknown codec.
         //
@@ -395,6 +446,18 @@ mod tests {
     #[test]
     fn pcm_codec_name_is_correct() {
         assert_eq!(codec_name_from_debug("CodecType(264)"), "PCM");
+    }
+
+    #[test]
+    fn cached_codec_identifiers_follow_current_decoder_names() {
+        for (id, expected) in [(8195, "ALAC"), (4101, "Opus"), (256, "PCM"), (291, "PCM")] {
+            let mut metadata = AudioMetadata {
+                codec: format!("Unknown (CodecType({id}))"),
+                ..Default::default()
+            };
+            metadata.normalize();
+            assert_eq!(metadata.codec, expected);
+        }
     }
 
     #[test]

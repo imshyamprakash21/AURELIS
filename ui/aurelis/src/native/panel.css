@@ -1,0 +1,32 @@
+.native .menu {width:202px;top:36px;padding:8px;background:#17181cf7;border-radius:12px;box-shadow:0 15px 55px #0009}
+.native .menu button {font-size:13px;padding:12px;color:#eee8de;border-radius:6px}
+.song7 {display:grid;grid-template-columns:minmax(0,1fr) 46px 40px}
+.song7 .native-row {min-width:0}
+.song7>button:not(.native-row) {background:none;color:#dfc09c;border:0;border-top:1px solid #ffffff12;font:13px var(--mono)}
+.panel7 {color-scheme:dark;display:flex;flex-direction:column;gap:14px;padding:clamp(22px,3vw,44px);margin:auto;width:min(840px,92vw);height:min(640px,91vh);border-radius:22px;border:1px solid #e7d1bf30;background:radial-gradient(ellipse at 90% 0%,#49312e66,transparent 65%),#101115;color:#eee8e0;box-shadow:0 24px 80px #000a;font:14px/1.5 system-ui,sans-serif;overflow:auto}
+.panel7::backdrop {background:#040507b8}
+.panel7 :is(header,footer,.tools7,.options7,form) {display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.panel7 :is(header,footer) {justify-content:space-between}
+.panel7 h2,.panel7 h3 {font:300 32px/1.2 var(--display);margin:0;overflow-wrap:anywhere;max-width:75%}
+.panel7 h3 {font-size:25px;margin-bottom:26px}
+.panel7 header {border-bottom:1px solid #ffffff1a;padding-bottom:16px}
+.panel7 p,.panel7 small,.panel7 footer {color:#bfbec5}
+.panel7 p {line-height:1.7;margin:14px 0 22px;overflow-wrap:anywhere}
+.panel7 :is(button,input) {color:#e9e4dc;font:inherit;border:1px solid #ffffff20;background:#ffffff06;padding:7px 12px;border-radius:8px;accent-color:#e2bd99}
+.panel7 button {font-size:13px}
+.panel7 button:disabled {opacity:.48;cursor:default}
+.panel7 button:not(:disabled):hover,.song7>button:hover,.panel7 :is([aria-current=true],[aria-pressed=true],[aria-checked=true]) {background-color:#dfb78017;color:#f4c89e}
+.panel7 :focus-visible {outline:2px solid #e2bd99;outline-offset:-2px}
+.panel7 .add7 {text-overflow:ellipsis;overflow:hidden;white-space:nowrap;flex:none;align-self:flex-start;max-width:100%;color:#f4c89e}
+.settings7 {display:grid;grid-template-columns:190px 1fr;gap:5%;flex:1;overflow:auto}
+.settings7 nav {display:flex;flex-direction:column;gap:2px;border-right:1px solid #ffffff12;padding-right:16px}
+.settings7 nav button {text-align:left;padding:9px 13px;background:transparent;border:0;color:#c4c2c3}
+.settings7 section {padding:8px 24px 8px 0}
+.settings7 input {display:block;width:100%;margin:15px 0 28px}
+.settings7 section button {margin:0 6px 6px 0}
+.panel7 .rows7 {flex:1;overflow:auto;min-height:90px}
+.rows7>div {display:flex;gap:6px;align-items:center;padding:8px;border-bottom:1px solid #ffffff12;color:#b6b1ad}
+.rows7 .track7 {flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;text-align:left;color:#eee8de;background:none;border:0;font-size:15px}
+.rows7 small {display:block;text-overflow:ellipsis;overflow:hidden}
+.large-lyrics .native .player-scroll .lyric-line {font-size:clamp(25px,2.6vw,36px)}
+@media(max-width:1100px){.native-tools {gap:15px}.native-tools input {max-width:31vw}.song7 .native-row {gap:10px;grid-template-columns:2fr 1.2fr 1fr 52px 46px}}

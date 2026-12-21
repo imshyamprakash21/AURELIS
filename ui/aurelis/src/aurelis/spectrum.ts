@@ -3,15 +3,18 @@ import type { Track } from "./library";
 
 /**
  * Phase 2 spectral layer.
- *   AnalysisSource (simulated today, Web Audio FFT later)
- *     → AnalysisFrame.spectrum (log-spaced 20 Hz–20 kHz bins)
+ *   AnalysisSource (native output or browser demo)
+ *     → AnalysisFrame.spectrum (frequency bands)
  *     → SpectrumState (seven named bands, smoothed in two tempi)
  *     → UniverseVisualResponse (what the Universe may do)
  * Visual code reads only the response. Nothing visual touches raw bins.
  */
+// Environment responses always use the precision bands, even in extended view.
+const F_MIN = 20, DISPLAY_MAX = 20000;
+
 export const BAND_DEFS = [
   ["subBass", 20, 60], ["bass", 60, 250], ["lowMid", 250, 500], ["mid", 500, 2000],
-  ["upperMid", 2000, 4000], ["presence", 4000, 6000], ["brilliance", 6000, 20000],
+  ["upperMid", 2000, 4000], ["presence", 4000, 6000], ["brilliance", 6000, DISPLAY_MAX],
 ] as const;
 export type BandName = (typeof BAND_DEFS)[number][0];
 export type Bands = Record<BandName, number>;
@@ -34,21 +37,17 @@ const zero = (): Bands => Object.fromEntries(NAMES.map((n) => [n, 0])) as Bands;
 export const createSpectrum = (): SpectrumState => ({ ...zero(), energy: 0, dominantBand: "mid" });
 export const createResponse = (): UniverseVisualResponse => ({ pressure: 0, body: 0, illumination: 0, highlight: 0, sparkle: 0 });
 
-/** Bin index for a frequency in a log-spaced 20 Hz–20 kHz spectrum of n bins. */
-const native = import.meta.env.MODE === "native";
-export let F_MIN = native ? 30 : 20, F_MAX = native ? 16000 : 20000;
-export function setOutputRate(rate: number) {
-  F_MAX = rate ? Math.min(16000, rate * .475) : 16000;
-  F_MIN = Math.max(1, Math.min(30, F_MAX / 2));
+/** Bin index in the measured frequency range. */
+function binOf(hz: number, n: number) {
+  return Math.min(n - 1, Math.round(Math.log(hz / F_MIN) / Math.log(DISPLAY_MAX / F_MIN) * (n - 1)));
 }
-const binOf = (hz: number, n: number) => Math.min(n - 1, Math.round((Math.log(hz / F_MIN) / Math.log(F_MAX / F_MIN)) * (n - 1)));
 
 /** Band aggregation + normalization: mean energy of each band's bins, scaled by a per-band reference level. */
 const REFERENCE: Bands = { subBass: .7, bass: .65, lowMid: .55, mid: .45, upperMid: .35, presence: .3, brilliance: .25 };
 export function aggregate(spectrum: Float32Array, out: Bands) {
   const n = spectrum.length;
   for (const [name, lo, hi] of BAND_DEFS) {
-    const a = Math.max(0, binOf(lo, n)), b = Math.max(a, Math.min(n - 1, binOf(hi, n) - (hi < 20000 ? 1 : 0)));
+    const a = Math.max(0, binOf(lo, n)), b = Math.max(a, Math.min(n - 1, binOf(hi, n) - (hi < DISPLAY_MAX ? 1 : 0)));
     let sum = 0; for (let i = a; i <= b; i++) sum += spectrum[i];
     out[name] = Math.min(1, sum / (b - a + 1) / REFERENCE[name]);
   }

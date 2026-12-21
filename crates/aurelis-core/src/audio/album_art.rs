@@ -1,6 +1,5 @@
 use std::{
     error::Error,
-    fs::File,
     io,
     path::{Path, PathBuf},
 };
@@ -122,7 +121,7 @@ impl AlbumArt {
 /// lookups may ignore them so artwork problems never prevent playback.
 pub fn extract_album_art<P: AsRef<Path>>(path: P) -> Result<Option<AlbumArt>, Box<dyn Error>> {
     let path = path.as_ref();
-    let file = File::open(path)?;
+    let file = super::open_media(path)?;
     let media_source = MediaSourceStream::new(Box::new(file), Default::default());
     let mut hint = Hint::new();
 
@@ -134,7 +133,7 @@ pub fn extract_album_art<P: AsRef<Path>>(path: P) -> Result<Option<AlbumArt>, Bo
         &hint,
         media_source,
         &Default::default(),
-        &Default::default(),
+        &super::probe_limits(),
     )?;
     let mut format = probed.format;
 
