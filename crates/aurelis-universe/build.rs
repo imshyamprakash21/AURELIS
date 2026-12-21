@@ -2,6 +2,7 @@
 fn main() {
     let manifest = tauri_build::AppManifest::new().commands(&[
         "subscribe",
+        "enable_presence",
         "choose_folder",
         "control",
         "list_tracks",

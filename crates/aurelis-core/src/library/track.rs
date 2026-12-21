@@ -6,6 +6,12 @@ use crate::audio::AudioMetadata;
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct TrackId(u64);
 
+impl std::fmt::Display for TrackId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
 impl TrackId {
     pub(super) const fn new(value: u64) -> Self {
         Self(value)

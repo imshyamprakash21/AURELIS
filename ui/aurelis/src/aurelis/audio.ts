@@ -1,10 +1,12 @@
+import {paintClock,observeFrame,visuals,watchPower} from "./quality"
 import type { Track } from "./library";
+import { measurements, NATIVE_BAND_COUNT, PlaybackClock, setOutputRate } from "./measurements";
 import { SpectrumProcessor, spectralProfile, type SpectralProfile } from "./spectrum";
-import { SimulatedFft, type FftSource, setOutputRate } from "./analyser-engine";
+import { SimulatedFft, type FftSource } from "./analyser-engine";
 
 /** One frame of audio analysis. A real Web Audio AnalyserNode / native FFT fills exactly this shape. */
 export type AnalysisFrame = {
-  spectrum: Float32Array; // 0..1 per band, log-spaced 20 Hz – 20 kHz
+  spectrum: Float32Array; // 0..1 per band from F_MIN to F_MAX
   rms: number; bass: number; mid: number; high: number; // 0..1
   onset: number; // 0..1 transient / beat intensity, decays quickly
   bpm: number | null; loudnessLufs: number | null; dynamicRange: number | null;
@@ -15,10 +17,10 @@ export interface AnalysisSource {
   sample(out: AnalysisFrame, time: number, playing: boolean, dt: number): void;
 }
 /** Output pipeline as reported by the audio engine. `null` = not reported / not verified; never display a guess. */
-export type OutputState = { engine: "simulated" | "native"; device: string | null; sampleRate: number | null; mode: "Exclusive" | "Shared" | null; bitPerfect: boolean | null; dsp: string[]; volume: number };
+export type OutputState = { engine: "simulated" | "native"; device: string | null; channels?: number | null; sampleRate: number | null; mode: "Exclusive" | "Shared" | null; bitPerfect: boolean | null; dsp: string[]; volume: number };
 
 const native = import.meta.env.MODE === "native";
-export const BANDS = native ? 40 : 56;
+export const BANDS = native ? NATIVE_BAND_COUNT : 56;
 export const createFrame = (): AnalysisFrame => ({ spectrum: new Float32Array(BANDS), rms: 0, bass: 0, mid: 0, high: 0, onset: 0, bpm: null, loudnessLufs: null, dynamicRange: null });
 
 const hash = (s: string) => { let h = 2166136261; for (const c of s) h = Math.imul(h ^ c.charCodeAt(0), 16777619); return (h >>> 0) / 4294967295; };
@@ -80,13 +82,12 @@ export function extractPalette(src: CanvasImageSource): { light: string; mid: st
 }
 
 /** Playback clock: the UI renders time from here every frame instead of from React state. */
-export const playback = {
-  position: 0, playing: false, stamp: performance.now(),
-  now() { return this.playing ? this.position + Math.min(native ? .35 : Infinity, (performance.now() - this.stamp) / 1000) : this.position; },
-  set(position: number, playing: boolean) { this.position = position; this.playing = playing; this.stamp = performance.now(); },
-};
+export const playback = new PlaybackClock(native ? .35 : Infinity);
 
-const mixHex = (a: number[], b: number[], k: number) => a.map((v, i) => v + (b[i] - v) * k);
+function mixHex(a: number[], b: number[], k: number) {
+  for (let i=0;i<3;i++) a[i] += (b[i]-a[i])*k;
+  return a;
+}
 const hexRgb = (h: string) => [1, 3, 5].map((i) => parseInt(h.slice(i, i + 2), 16));
 export const rgba = (c: number[], a: number) => `rgba(${c[0] | 0},${c[1] | 0},${c[2] | 0},${a})`;
 
@@ -94,8 +95,9 @@ export const rgba = (c: number[], a: number) => `rgba(${c[0] | 0},${c[1] | 0},${
 export const environment = {
   source: (native ? { kind: "native", sample() {} } : new SimulatedAnalysis()) as AnalysisSource & { setTrack?: (t: Track) => void },
   frame: createFrame(),
-  fft: (native ? { kind: "native", get sampleRate() { return outputRate; }, fftSize: 4096,
-    read(out: Float32Array) { out.set(environment.frame.spectrum); } } : new SimulatedFft()) as FftSource,
+  fft: (native ? { kind: "native", get sampleRate() { return outputRate; }, fftSize: 1024,
+    read(out: Float32Array) { const offset = out.length === NATIVE_BAND_COUNT ? 0 : NATIVE_BAND_COUNT;
+      for (let i = 0; i < out.length; ++i) out[i] = measurements.current[offset + i]; } } : new SimulatedFft()) as FftSource,
   light: [233, 195, 160], mid: [168, 114, 106], deep: [42, 28, 39],
   target: { light: [233, 195, 160], mid: [168, 114, 106], deep: [42, 28, 39] },
   reduced: false, track: null as Track | null,
@@ -111,29 +113,41 @@ export function nativeRate(rate: number) {
   setOutputRate(rate);
 }
 
-// One native output meter per bar. The broad visual responses are averages,
-// never fabricated bins or claims about loudness, tempo or mood.
-export function nativeFrame(bands?: number[]) {
+// The visual response consumes display heights. Inspection always reads raw dBFS.
+export function nativeFrame(levels?: number[], features?: number[]) {
   const f = environment.frame;
-  if (bands?.length === 40) f.spectrum.set(bands);
-  else f.spectrum.fill(0);
-  const mean = (start: number, end: number) => {
-    let sum = 0;
-    for (let i = start; i < end; ++i) sum += f.spectrum[i];
-    return sum / (end - start);
-  };
-  f.bass = mean(0, 13);
-  f.mid = mean(13, 27);
-  f.high = mean(27, 40);
-  f.rms = mean(0, 40);
-  environment.response.glow = .5 + f.bass * .4;
+  if (levels && features?.length === 5) measurements.accept(levels);
+  else measurements.clear();
+  for (let i = 0; i < f.spectrum.length; ++i) {
+    const db = measurements.current[i];
+    f.spectrum[i] = Number.isFinite(db) ? Math.min(1, Math.max(0, 1 + db / 72)) : 0;
+  }
+  f.bass = features?.[0] ?? 0;
+  f.mid = features?.[1] ?? 0;
+  f.high = features?.[2] ?? 0;
+  f.rms = features?.[3] ?? 0;
+  f.onset = features?.[4] ?? 0;
+  environment.response.glow = .5 + Math.min(1, f.bass) * .4;
 }
 
 let last = performance.now(), started = false;
 export function startEnvironment(root: () => HTMLElement | null) {
   if (started) return; started = true;
   const mq = window.matchMedia("(prefers-reduced-motion: reduce)"); environment.reduced = mq.matches; mq.addEventListener("change", () => { environment.reduced = mq.matches; });
+  const paint = paintClock();
+  let lastEnergy = "", lastBass = "";
+  const palette = ["", "", ""];
+  const names = ["--env-light", "--env-mid", "--env-deep"];
+  if (native) watchPower()
   const tick = (now: number) => {
+    if(native) {
+      observeFrame(now,document.hidden)
+      environment.reduced=mq.matches || visuals.calm
+      if (document.hidden || !paint(now, visuals.economy || environment.reduced ? 30 : 60)) {
+        requestAnimationFrame(tick)
+        return
+      }
+    }
     const dt = Math.min(.05, (now - last) / 1000); last = now;
     environment.source.sample(environment.frame, playback.now(), playback.playing, dt);
     environment.spectrum.update(environment.frame, dt, environment.reduced);
@@ -142,8 +156,18 @@ export function startEnvironment(root: () => HTMLElement | null) {
     if (!native && environment.track) { const m = moodFor(environment.track, environment.frame), r = responseFor(m, environment.frame), q = 1 - Math.exp(-dt * 2); environment.mood = m; (Object.keys(r) as (keyof ResponseState)[]).forEach((key) => { environment.response[key] += (r[key] - environment.response[key]) * q; }); }
     const el = root(), f = environment.frame, calm = environment.reduced ? .25 : 1;
     if (el) { // a handful of custom properties on one element — CSS does the rest
-      el.style.setProperty("--env-light", rgba(environment.light, 1)); el.style.setProperty("--env-mid", rgba(environment.mid, 1)); el.style.setProperty("--env-deep", rgba(environment.deep, 1));
-      el.style.setProperty("--energy", (f.rms * calm).toFixed(3)); el.style.setProperty("--bass", (f.bass * calm).toFixed(3)); el.style.setProperty("--onset", (f.onset * calm).toFixed(3)); el.style.setProperty("--mid", (f.mid * calm).toFixed(3)); el.style.setProperty("--high", (f.high * calm).toFixed(3)); el.style.setProperty("--glow", environment.response.glow.toFixed(3)); el.style.setProperty("--brightness", environment.response.brightness.toFixed(3));
+      if (native && el.hasAttribute("data-calm") !== environment.reduced)
+        el.toggleAttribute("data-calm", environment.reduced);
+      // Only palette, RMS and bass are inherited CSS properties. The other
+      // features go directly to the canvas, lyric and shader renderers.
+      for (let i = 0; i < names.length; i++) {
+        const c = i === 0 ? environment.light : i === 1 ? environment.mid : environment.deep;
+        const color = rgba(c, 1);
+        if (palette[i] !== color) el.style.setProperty(names[i], palette[i] = color);
+      }
+      const energy = (f.rms * calm).toFixed(3), bass = (f.bass * calm).toFixed(3);
+      if (energy !== lastEnergy) el.style.setProperty("--energy", lastEnergy = energy);
+      if (bass !== lastBass) el.style.setProperty("--bass", lastBass = bass);
     }
     requestAnimationFrame(tick);
   };

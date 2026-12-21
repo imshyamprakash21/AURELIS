@@ -1,0 +1,223 @@
+/* The native shell uses the original display, UI and mono faces. Keep
+   presentation tokens separate from source colours and live signal levels. */
+.native {
+  color-scheme: dark;
+  --ink: #f2f0ee;
+  --secondary: #bdc0cb;
+  --quiet: #a3a8b6;
+  --accent: #eed0aa;
+  --lit-ink: color-mix(in srgb, var(--env-light) 24%, #fff);
+  --hairline: #ebe5db24;
+  --glass: linear-gradient(128deg, color-mix(in srgb, var(--env-mid) 12%, #1b1e27ee), #101217f5 78%);
+  --lift: inset 0 1px 0 #ffffff0c, 0 18px 54px -16px #000b;
+  --pad: clamp(16px, 1.55vw, 28px);
+  --gap: 12px;
+  --label: 500 11px/1.4 var(--ui);
+  --numbers: 12px/1.4 var(--mono);
+  --ease: cubic-bezier(.18,.76,.22,1);
+  --touch: 170ms;
+  --reveal: 580ms;
+  --focus: #f4d7ad;
+}
+.native * { scrollbar-width: thin; scrollbar-color: #65636b transparent }
+.native :is(button,input,summary,[tabindex]):focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 3px;
+}
+.native :is(.lyric-line,.native-row,.panel7 button,.group6,.story6):focus-visible { outline-offset: -2px }
+.native :is(.primary-nav,.sky-camera,.menu,.panel7,.studio,.native-library) button {
+  transition: background-color var(--touch), color var(--touch), border-color var(--touch)
+}
+.native :is(.menu,.panel7,.journal,.imv .imv-dock,.imv-level) {
+  background: var(--glass);
+  box-shadow: var(--lift);
+  border: 1px solid var(--hairline)
+}
+.native .topbar { padding-inline: clamp(22px,3vw,64px); gap: clamp(18px,2.6vw,50px) }
+.native .primary-nav button { font-size: clamp(12px,.85vw,15px); min-height: 34px }
+.native .primary-nav button.is-active { color: var(--ink) }
+.native .menu-button { min-width: 34px; min-height: 32px; color: var(--secondary) }
+.native .native-volume { color: var(--secondary); font-size: 12px }
+.native .native-volume input { height: 16px; accent-color: var(--accent) }
+.native .top-listening { font-size: 13px }
+.native .tiny-label { font: var(--label); color: var(--secondary); letter-spacing: .13em }
+.native .player-link { color: var(--secondary); font-size: 11px }
+.native .player-link:hover { color: var(--ink) }
+.native .native-library { padding-top: clamp(20px,4vh,52px); padding-inline: 6vw }
+.native .native-tools { flex-wrap: wrap; gap: var(--pad); margin-block: 20px 28px }
+.native .native-tools input { padding-block: 10px; border-color: #ffffff42 }
+.native .native-tools input::placeholder { color: var(--quiet) }
+.native .song7 { grid-template-columns: minmax(0,1fr) 74px 78px }
+.native .song7>button:not(.native-row) { font: var(--numbers); color: var(--secondary) }
+.native .song7>button:not(.native-row):hover { color: var(--accent); background: #ffffff0a }
+.native .native-row { color: var(--secondary); font-size: 14px; padding-block: 16px }
+.native .native-row[aria-current=true] { background: linear-gradient(90deg,#f8c49010,transparent) }
+.native .panel7 :is(h1,h2),.native .journal h2 { letter-spacing: -.025em; color: var(--ink) }
+.native .panel7::backdrop,.native .journal::backdrop { background: #030507b8 }
+.native .settings7 nav button { font-size: 14px }
+.native .settings7 section p,.native .rows7 small { color: var(--secondary) }
+.native .rows7 .track7 { padding-block: 10px }
+.native .rows7>div:hover { background: #ffffff05 }
+.native .settings7 nav button[aria-current=true] { box-shadow: inset 2px 0 var(--accent) }
+
+/* Identity and field enter as two composited planes. The persistent mark
+   follows the hidden SVG slot until the word begins to recede. */
+.native .opening.stage-5 .opening-logo {
+  opacity: 1;
+  filter: none;
+  transform: none;
+  transition: transform 1s var(--ease), filter 1s, opacity 1s
+}
+.native .opening.stage-5 .aurelis-word { opacity: 0; letter-spacing: .42em }
+.native .opening-skip { color: var(--secondary); font-size: 11px; letter-spacing: .19em }
+.native.is-forming .living .planet { animation: none }
+.native.is-forming .living .orbit-field { animation: sky-rise 2.35s .35s var(--ease) backwards }
+.native.is-forming .living :is(.sky-legend,.sky-camera,.orbit-search,.field-intro) {
+  animation: sky-rise 1.15s 2.3s var(--ease) backwards
+}
+.native.is-forming .topbar { transition: opacity 1s 2.5s, transform 1s 2.5s var(--ease) }
+@keyframes sky-rise { from { opacity: 0 } to { opacity: 1 } }
+.native .living .orbit-atmosphere {
+  background: radial-gradient(ellipse at 42% 46%,color-mix(in srgb,var(--env-light) 14%, transparent), transparent 46%),
+              radial-gradient(ellipse at 74% 55%,color-mix(in srgb,var(--env-mid) 24%, transparent), transparent 54%);
+  opacity: calc(.56 + var(--energy) * .28)
+}
+.native .living .planet-shade {
+  background: radial-gradient(circle at var(--lx) var(--ly),#fffffb38,transparent 28%,#0203040a 46%,#02030480 72%,#020304ed 99%);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb,var(--object-color) 35%,#ffffff21),
+              inset 0 0 calc(var(--size) * .16) color-mix(in srgb,var(--object-color) 39%,transparent)
+}
+.native .living .planet:hover .planet-aura { opacity: .85 }
+.native .living .orbit-search input { font-size: clamp(15px,1.06vw,20px); padding-bottom: 9px }
+.native .living .field-intro small { color: var(--secondary); font-size: 12px }
+.native .living .sky-caption { width: 156px; height: 40px; text-shadow: 0 1px 5px #000, 0 0 10px #000 }
+.native .sky-caption strong { font-size: 13px; line-height: 20px; color: var(--ink) }
+.native .sky-caption small { font-size: 11px; line-height: 17px; color: var(--secondary) }
+.native .sky-list strong { font-size: 13px; line-height: 1.4 }
+.native .sky-list small,.native .sky-legend small,.native #sky-results p { font-size: 11px; color: var(--secondary) }
+.native .sky-list>div { padding-inline: 6px; border-radius: 6px }
+.native .sky-list>div:has(.selected),.native .sky-list>div:hover { background: #ffffff0a }
+.native .sky-camera button { min-width: 32px; min-height: 32px; border-radius: 16px }
+.native .sky-camera button:hover { background: #ffffff0d; color: var(--lit-ink) }
+.native .sky-legend,.native .sky-camera button:nth-child(odd) { font-size: 12px }
+
+/* Listening workspace. Keep the sleeve and credits on the same optical
+   axis when both columns fit. Honour the original stacked layout below it. */
+.native .pa-key {
+  background: radial-gradient(ellipse 51% 61% at 20% 38%,color-mix(in srgb,var(--env-mid) 30%,transparent),transparent 77%);
+  opacity: calc(.76 + var(--energy) * .19)
+}
+.native .player-frame { padding-bottom: var(--gap); gap: clamp(10px,1.6cqh,22px) }
+.native .deck-id { animation: enter-credit var(--reveal) var(--ease) both }
+@keyframes enter-credit { from { opacity: .18; transform: translateY(5px) } }
+.native .deck-id h1 { animation: none; color: var(--ink); line-height: 1.12; margin-bottom: 10px }
+.native .deck-artist { color: #e2e0df; font-size: clamp(15px,1vw,19px) }
+.native .deck-album,.native .deck-controls time { color: var(--secondary); font-size: 13px }
+.native .deck-album i { color: var(--quiet) }
+.native .deck-art .cover-large { border-radius: 6px; box-shadow: 0 25px 56px -25px #000e, 0 0 0 1px #ffffff1a }
+.native .deck-controls { margin-top: 5px; padding: 7px 15px; border: 1px solid #ffffff17; border-radius: 64px;
+  background: linear-gradient(118deg,#ffffff09, color-mix(in srgb,var(--env-mid) 10%,#10131a9c), #ffffff08);
+  box-shadow: inset 0 1px #ffffff06, 0 12px 34px -15px #0009 }
+.native .deck-controls .ctl-play { background: var(--lit-ink); color: #141519; border-color: #ffffff4d }
+.native .deck-controls .ctl-play:hover { background: #fff }
+.native .deck-controls .ctl-play :is(.play-glyph,.pause-glyph) { border-left-color: currentColor }
+.native .deck-controls .ctl-play .pause-glyph { border-right-color: currentColor }
+.native .deck-controls .ctl-glass { border-color: #ffffff20; color: var(--ink); background: #ffffff08 }
+.native .deck-controls .ctl-glass:hover:enabled { background: #ffffff17 }
+.native .lyrics-head p,.native .lyrics-head b,.native .lyrics-light,.native .lyrics-format,.native .lyrics-head kbd { color: var(--secondary) }
+.native .lyrics-head b { color: var(--ink) }
+.native .player-lyrics .lyric-line { opacity: max(.31,calc(.67 - var(--d) * .075)); filter: none }
+.native .player-lyrics .lyric-line.is-next { opacity: calc(.71 + var(--approach,0) * .2) }
+.native .player-lyrics .lyric-line:is(:hover,:focus-visible,.is-current) { opacity: 1 }
+.native .player-lyrics .lyric-line.is-current,.native .imv .lyric-immersive .lyric-line.is-current {
+  --lit: var(--lit-ink); --unlit: #a9abb9
+}
+.native .player-lyrics .lyric-line.is-current .lyric-text { filter: none }
+.native .lyric-field.is-empty :is(p,small) { color: var(--secondary) }
+.native .analyser { font: var(--numbers) }
+.native .an-head { gap: 4px var(--gap); padding-right: 0 }
+.native .an-readout { color: var(--secondary) }
+.native .an-readout b,.native .an-readout.is-active,.native .an-peak:hover { color: var(--ink) }
+.native .an-readout.is-active b,.native .an-peak.is-on { color: var(--lit-ink) }
+.native .an-source,.native .an-peak { color: var(--secondary) }
+.native .an-peak { min-height: 28px; padding-inline: 3px }
+.native .an-plot:focus-visible { outline: 1px solid #edcd9e9c; outline-offset: 4px }
+.native .player-meta { gap: 12px var(--pad); border-top-color: var(--hairline) }
+.native .player-meta :is(dt,dd) { margin: 0 }
+.native .player-meta dt { font: var(--label); letter-spacing: .105em; color: var(--quiet); margin-bottom: 3px }
+.native .player-meta dd { font: var(--numbers); color: #dbdce2 }
+.native .player-meta dl { gap: 8px clamp(14px,1.8cqw,34px) }
+.native .player-meta dl.meta-output { border-left: 2px solid color-mix(in srgb,var(--env-light) 45%,transparent); padding-left: 14px }
+.native .player-meta .meta-output dd { max-width: min(40cqw,420px) }
+@container stage (max-height: 580px) and (min-width: 800px) {
+  .native .deck-id { align-self: center; padding-block: 4px }
+  .native .deck-id h1 { font-size: clamp(26px,2.42cqw,41px) }
+}
+@media (max-height: 810px) {
+  .native .player-frame { padding-block: 10px; gap: 9px }
+  .native .deck-controls { padding-block: 4px }
+  .native .player-meta { gap: 9px 15px; padding-top: 9px }
+  .native .player-meta dl { gap: 8px 15px }
+  .native .player-meta dt { font-size: 10px; margin-bottom: 1px }
+  .native .lyrics-light { display: none }
+}
+
+/* Immersive shares the transport materials, with separate reading planes. */
+.native .imv .imv-dock { border-radius: 25px; backdrop-filter: blur(12px) saturate(1.1) }
+.native .imv[data-mode="Celestial"] .imv-title { text-shadow: 0 2px 17px #000 }
+.native .imv[data-mode="Celestial"] .imv-lyrics { inset-inline: 10% }
+.native .imv[data-mode="Lyrical"] .lyric-line:not(.is-current) { opacity: max(.29,calc(.68 - var(--d) * .09)) }
+.native .imv[data-mode="Lyrical"] .lyric-line:is(:hover,:focus-visible) { opacity: 1 }
+.native .imv[data-mode="Lyrical"] .lyric-line.is-next { opacity: calc(.63 + var(--approach,0) * .16) }
+.native .imv[data-mode="Spectral"] .imv-lyrics { top: 12%; bottom: 73% }
+.native .imv[data-mode="Spectral"] .lyric-text { filter: drop-shadow(0 1px 5px #05060c) }
+.native .imv-spectrum .analyser { font-size: clamp(12px,.9vw,15px) }
+.native .imv-controls button[aria-pressed=true] { background-color: #ffffff20; color: white }
+
+/* The fingerprint and spectrogram supply their own colour. Warm labels
+   and one set of rules keep the two reading surfaces related. */
+.native .studio {
+  --rule: var(--hairline); --muted: var(--secondary); --gold: var(--accent);
+  background: radial-gradient(ellipse at 48% 13%,#2823304a,transparent 62%),linear-gradient(150deg,#07090df0,#100f15e5 48%,#08090cf5)
+}
+.native .sheet6 { width: min(89%,1570px) }
+.native .heading6 { flex-wrap: wrap; row-gap: var(--gap) }
+.native .studio small { font: var(--label); letter-spacing: .135em }
+.native .studio :is(p,details) { font-size: clamp(13px,.92vw,15px) }
+.native .studio :is(.group6,.story6) { border-radius: 4px }
+.native .studio :is(.group6[data-lit=true],.group6:hover,.story6:hover) { background: #ffffff09; color: var(--ink) }
+.native .studio .caption6 { color: var(--secondary); min-height: 30px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis }
+.native .caption6 strong { color: var(--accent); font-weight: 500 }
+.native .studio .range6 button { color: var(--secondary) }
+.native .studio .range6 button[aria-pressed=true] { color: var(--accent) }
+.native .studio .line6 { flex-wrap: wrap; row-gap: 6px }
+.native .studio .line6>span { color: #d7d7de; line-height: 1.5 }
+.native .studio .map6 canvas { border-radius: 5px }
+.native .map6 i,.native .map6 b { box-shadow: 0 0 2px #000b; background-color: #ffffffce }
+.native .studio :is(dt,.band6 span) { color: #d2d2da }
+.native .studio :is(.columns6,.chronicle6,.summary6,.source6) { column-gap: clamp(24px,3.2vw,60px) }
+.native .studio .band6>div { height: 4px; border-radius: 2px; overflow: hidden }
+.native .studio .band6 i { background: linear-gradient(90deg,#b98776,var(--accent)) }
+@media (max-width: 1150px) {
+  .native .topbar { gap: 15px; padding-inline: 20px }
+  .native .primary-nav,.native .top-actions { gap: 12px }
+  .native .top-listening { max-width: 13vw }
+  .native .native-volume input { width: 62px }
+  .native .song7 { grid-template-columns: minmax(0,1fr) 60px 67px }
+  .native .native-row { font-size: 13px }
+  .native .studio .columns6 { grid-template-columns: repeat(2,minmax(0,1fr)); gap: 24px }
+  .native .studio .columns6 section:last-child { grid-column: 1/-1 }
+  .native .analyser { font-size: 11px }
+  .native .an-tools { gap: 9px }
+}
+.native[data-calm] *,.native[data-calm] *::before,.native[data-calm] *::after {
+  animation: none !important; transition: none !important; scroll-behavior: auto !important
+}
+.native[data-calm] .opening-logo,.native[data-calm] .lyric-line { transform: none !important }
+@media (prefers-reduced-motion: reduce) {
+  .native *,.native *::before,.native *::after { animation: none !important; transition: none !important; scroll-behavior: auto !important }
+}
+@media (forced-colors: active) {
+  .native .lyric-line.is-current .lyric-word { background: none; color: CanvasText }
+  .native button:focus-visible { outline: 2px solid Highlight }
+}

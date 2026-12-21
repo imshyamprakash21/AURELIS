@@ -1,6 +1,9 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 mod art;
+mod collection;
+mod lab;
 mod player;
+mod presence;
 mod protocol;
 
 use player::{Message, Player};
@@ -61,12 +64,34 @@ fn list_tracks(page: PageRequest, bridge: State<'_, Bridge>) -> Result<(), &'sta
 }
 
 #[tauri::command]
+async fn enable_presence(
+    window: WebviewWindow,
+    generation: u32,
+    bridge: State<'_, Bridge>,
+) -> Result<(), &'static str> {
+    let consent = rfd::AsyncMessageDialog::new().set_parent(&window)
+            .set_title("Share listening on Discord?")
+            .set_description("Discord will receive the current title (or filename), artist, album and playback times while playing this session. Your Discord profile may show this publicly.")
+            .set_buttons(rfd::MessageButtons::YesNo).show().await;
+    if consent == rfd::MessageDialogResult::Yes {
+        bridge.send(Message::Control(
+            generation,
+            Control::Presence { enabled: true },
+        ))?;
+    }
+    Ok(())
+}
+
+#[tauri::command]
 fn control(
     generation: u32,
     action: Control,
     bridge: State<'_, Bridge>,
 ) -> Result<(), &'static str> {
     action.validate()?;
+    if matches!(action, Control::Presence { enabled: true }) {
+        return Err("Native consent required.");
+    }
     bridge.send(Message::Control(generation, action))
 }
 
@@ -96,6 +121,7 @@ fn main() -> tauri::Result<()> {
         })
         .invoke_handler(tauri::generate_handler![
             subscribe,
+            enable_presence,
             choose_folder,
             control,
             list_tracks

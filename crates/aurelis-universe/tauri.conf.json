@@ -6,11 +6,11 @@
   "app": {
     "windows": [],
     "security": {
-      "csp": "default-src 'none'; script-src 'self'; connect-src ipc: http://ipc.localhost; img-src 'self' data:; style-src 'self' 'unsafe-inline'; font-src 'self'; media-src 'none'; base-uri 'none'; object-src 'none'; frame-src 'none'; form-action 'none'",
+      "csp": "default-src 'none'; script-src 'self'; connect-src ipc: http://ipc.localhost; img-src 'self' data:; style-src 'self' 'unsafe-inline'; font-src 'self'; media-src 'none'; base-uri 'none'; object-src 'none'; frame-src 'none'; worker-src 'self'; frame-ancestors 'none'; form-action 'none'",
       "capabilities": [{
         "identifier": "player",
         "windows": ["main"],
-        "permissions": ["allow-subscribe", "allow-choose-folder", "allow-control", "allow-list-tracks"]
+        "permissions": ["allow-subscribe", "allow-enable-presence", "allow-choose-folder", "allow-control", "allow-list-tracks", "core:window:allow-is-fullscreen", "core:window:allow-set-fullscreen"]
       }]
     }
   },

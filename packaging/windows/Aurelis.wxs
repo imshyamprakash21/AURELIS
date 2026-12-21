@@ -1,0 +1,40 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
+  <Product Id="*" Name="$(var.Title)" Language="1033" Version="$(var.Version)" Manufacturer="Shyam Prakash" UpgradeCode="$(var.Upgrade)">
+    <Package InstallerVersion="500" Compressed="yes" InstallScope="perUser" InstallPrivileges="limited" Platform="x64" Description="AURELIS local music player"/>
+    <MajorUpgrade DowngradeErrorMessage="A newer AURELIS version is installed. Uninstall it before rolling back." Schedule="afterInstallInitialize"/>
+    <MediaTemplate EmbedCab="yes" CompressionLevel="high"/>
+    <Icon Id="Aurelis.ico" SourceFile="crates\aurelis-universe\icons\icon.ico"/>
+    <Property Id="ARPPRODUCTICON" Value="Aurelis.ico"/>
+    <Property Id="WEBVIEW_MACHINE">
+      <RegistrySearch Id="RuntimeMachine" Root="HKLM" Key="SOFTWARE\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}" Name="pv" Type="raw" Win64="no"/>
+    </Property>
+    <Property Id="WEBVIEW_USER">
+      <RegistrySearch Id="RuntimeUser" Root="HKCU" Key="SOFTWARE\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}" Name="pv" Type="raw" Win64="no"/>
+    </Property>
+    <Condition Message="Install Microsoft Edge WebView2 Runtime first. The offline kit includes the signed x64 installer.">Installed OR (WEBVIEW_MACHINE AND WEBVIEW_MACHINE &lt;&gt; "0.0.0.0") OR (WEBVIEW_USER AND WEBVIEW_USER &lt;&gt; "0.0.0.0")</Condition>
+    <Directory Id="TARGETDIR" Name="SourceDir">
+      <Directory Id="LocalAppDataFolder">
+          <Directory Id="INSTALLDIR" Name="$(var.Title)">
+            <Component Id="Player" Guid="$(var.PlayerGuid)" Win64="yes">
+              <RegistryValue Root="HKCU" Key="Software\$(var.Title)" Name="Version" Type="string" Value="[ProductVersion]" KeyPath="yes"/>
+              <File Id="App" Source="target\phase81\release\aurelis-universe.exe"/>
+              <File Id="License" Source="target\phase81\release\LICENSE.txt"/>
+              <File Id="Notices" Source="target\phase81\release\THIRD-PARTY-NOTICES.txt"/>
+              <File Id="Inventory" Source="target\phase81\release\aurelis.cdx.json"/>
+              <RemoveFolder Id="PlayerFolder" On="uninstall"/>
+            </Component>
+          </Directory>
+      </Directory>
+      <Directory Id="ProgramMenuFolder">
+        <Component Id="Menu" Guid="$(var.MenuGuid)" Win64="yes">
+          <RegistryValue Root="HKCU" Key="Software\$(var.Title)" Name="Menu" Type="integer" Value="1" KeyPath="yes"/>
+          <Shortcut Id="Launch" Name="$(var.Title)" Target="[INSTALLDIR]aurelis-universe.exe" WorkingDirectory="INSTALLDIR" Icon="Aurelis.ico"/>
+        </Component>
+      </Directory>
+    </Directory>
+    <Feature Id="Complete" Title="$(var.Title)" Level="1"><ComponentRef Id="Player"/><ComponentRef Id="Menu"/></Feature>
+    <UIRef Id="WixUI_Minimal"/>
+    <WixVariable Id="WixUILicenseRtf" Value="target\phase81\license.rtf"/>
+  </Product>
+</Wix>

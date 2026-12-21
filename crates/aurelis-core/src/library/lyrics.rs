@@ -29,8 +29,29 @@ impl Lyrics {
         // view as well as the source file and preserve unusual files as text.
         let mut remaining = MAX_LYRICS_FILE_BYTES as usize;
         let input = contents.strip_prefix('\u{feff}').unwrap_or(contents);
+        // Positive LRC offsets advance the lyrics. A tag applies to the
+        // entire file, including lines above it. Ignore malformed tags.
+        let offset = input
+            .lines()
+            .filter_map(|line| {
+                let (name, value) = line
+                    .trim()
+                    .strip_prefix('[')?
+                    .strip_suffix(']')?
+                    .split_once(':')?;
+                if !name.eq_ignore_ascii_case("offset") {
+                    return None;
+                }
+                value.trim().parse::<i32>().ok()
+            })
+            .next_back()
+            .unwrap_or_default();
+        // Keep signed millisecond positions until the final conversion. A
+        // refrain after a clipped first line must retain the original spacing.
+        let adjust = |t: Duration| t.as_millis() as i128 - i128::from(offset);
+        let mut segment_budget = 65536usize;
         for line in input.lines() {
-            let mut remainder = line;
+            let mut remainder = line.trim_start();
             let mut timestamps = Vec::new();
             let mut malformed = false;
 
@@ -44,6 +65,11 @@ impl Lyrics {
                     malformed = true;
                     break;
                 };
+                if timestamps.len() >= 16_384 {
+                    return Self::Plain {
+                        text: input.to_owned(),
+                    };
+                }
                 timestamps.push(timestamp);
                 remainder = &remainder[closing_bracket + 1..];
             }
@@ -56,15 +82,31 @@ impl Lyrics {
                     };
                 }
                 remaining -= cost;
-                let (text, segments) = parse_timed_segments(remainder)
+                let (text, mut segments) = parse_timed_segments(remainder, timestamps[0])
                     .unwrap_or_else(|| (remainder.to_owned(), Vec::new()));
-                // LRC allows many timestamps for one refrain. Share both the
-                // line and enhanced segments across occurrences and cache hits.
+                if segments.windows(2).any(|w| w[1].timestamp < w[0].timestamp) {
+                    // Out-of-order syllables still have a usable line timestamp.
+                    segments.clear();
+                }
+                let Some(left) =
+                    segment_budget.checked_sub(segments.len().saturating_mul(timestamps.len()))
+                else {
+                    return Self::Plain {
+                        text: contents.to_owned(),
+                    };
+                };
+                segment_budget = left;
+                let original = timestamps[0];
+                for s in &mut segments {
+                    s.relative_ms = s.timestamp.as_millis() as i128 - original.as_millis() as i128;
+                    s.timestamp = playback_time(adjust(s.timestamp));
+                }
                 let text: Arc<str> = text.into();
                 let segments: Arc<[SyncedLyricSegment]> = segments.into();
                 for timestamp in timestamps {
                     lines.push(SyncedLyricLine {
-                        timestamp,
+                        timestamp: playback_time(adjust(timestamp)),
+                        start_ms: adjust(timestamp),
                         text: text.clone(),
                         segments: segments.clone(),
                     });
@@ -107,10 +149,15 @@ impl Lyrics {
     }
 }
 
+fn playback_time(ms: i128) -> Duration {
+    Duration::from_millis(ms.clamp(0, u64::MAX as i128) as u64)
+}
+
 /// One line of synchronized lyrics.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SyncedLyricLine {
     timestamp: Duration,
+    start_ms: i128,
     text: Arc<str>,
     segments: Arc<[SyncedLyricSegment]>,
 }
@@ -126,6 +173,12 @@ impl SyncedLyricLine {
         &self.text
     }
 
+    /// A repeated refrain shares the first occurrence's segments. Shift
+    /// each stamp by the line displacement without copying the lyric text.
+    pub fn segment_time(&self, segment: &SyncedLyricSegment) -> Duration {
+        playback_time(self.start_ms + segment.relative_ms)
+    }
+
     /// Timed text segments for enhanced LRC, or an empty slice for line-timed
     /// LRC. A segment usually represents one word, but may contain a syllable
     /// or any other text fragment timed by the source file.
@@ -138,6 +191,7 @@ impl SyncedLyricLine {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SyncedLyricSegment {
     timestamp: Duration,
+    relative_ms: i128,
     text: String,
 }
 
@@ -153,29 +207,112 @@ impl SyncedLyricSegment {
     }
 }
 
-/// Load lyrics from a same-stem `.elrc` or `.lrc` file, or a `.txt` fallback.
-///
-/// Missing sidecars return `Ok(None)`. Enhanced LRC has precedence over LRC,
-/// which has precedence over plain text. A malformed timed sidecar is
-/// preserved as plain text when it has no valid line timestamps.
-pub fn load_lyrics_for_track(track: &Track) -> Result<Option<Lyrics>, LyricsError> {
-    let audio_path = track.path();
-    for extension in ["elrc", "lrc", "txt"] {
-        let path = audio_path.with_extension(extension);
-        match read_lyrics_file(&path) {
-            Ok(contents) => {
-                let lyrics = if extension != "txt" {
-                    Lyrics::parse_lrc(&contents)
-                } else {
-                    Lyrics::Plain { text: contents }
-                };
-                return Ok(Some(lyrics));
+// Some lyric managers use Artist_Album_01_Title instead of the media stem.
+// Match both tagged endpoints, never an arbitrary substring or a title alone.
+// Avoid unbounded directory scans, ambiguous editions and linked directories.
+fn tagged_sidecar(dir: &Path, track: &Track) -> Option<PathBuf> {
+    let meta = track.metadata();
+    let norm = |s: &str| {
+        s.split(|c: char| !c.is_alphanumeric())
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_lowercase()
+    };
+    let artist = norm(meta.artist.as_deref().or(meta.album_artist.as_deref())?);
+    let title = norm(meta.title.as_deref()?);
+    if artist.is_empty() || title.is_empty() || !std::fs::symlink_metadata(dir).ok()?.is_dir() {
+        return None;
+    }
+    let mut found = None;
+    for (i, item) in std::fs::read_dir(dir).ok()?.enumerate() {
+        if i >= 2048 {
+            return None;
+        }
+        let item = item.ok()?;
+        let path = item.path();
+        if !path
+            .extension()
+            .and_then(|s| s.to_str())
+            .is_some_and(|s| s.eq_ignore_ascii_case("lrc") || s.eq_ignore_ascii_case("elrc"))
+        {
+            continue;
+        }
+        let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let name = norm(stem);
+        if let Some(remainder) = name.strip_prefix(&artist).and_then(|s| s.strip_prefix(' '))
+            && (remainder == title
+                || remainder
+                    .strip_suffix(&title)
+                    .is_some_and(|s| s.ends_with(' ')))
+            && item.file_type().ok()?.is_file()
+        {
+            if found.is_some() {
+                return None;
             }
-            Err(source) if source.kind() == io::ErrorKind::NotFound => {}
-            Err(source) => return Err(LyricsError { path, source }),
+            found = Some(path);
         }
     }
-    Ok(None)
+    found
+}
+
+/// Only derive exact local names from the indexed filename. Never use tags
+/// as paths. Adjacent timed files win over dedicated folders and embedded tags.
+pub fn load_lyrics_for_track(track: &Track) -> Result<Option<Lyrics>, LyricsError> {
+    let audio = track.path();
+    let Some(name) = audio.file_name() else {
+        return Ok(None);
+    };
+    let folder = audio.parent().unwrap_or(Path::new("."));
+    let bases = [
+        Some(audio.to_path_buf()),
+        Some(folder.join("lyrics").join(name)),
+        folder.parent().map(|p| p.join("lyrics").join(name)),
+    ];
+    for base in bases.into_iter().flatten() {
+        for path in [
+            base.with_extension("elrc"),
+            base.with_extension("lrc"),
+            base.with_extension("elrc.lrc"),
+            base.with_extension("lrc.lrc"),
+            base.with_added_extension("elrc"),
+            base.with_added_extension("lrc"),
+        ] {
+            match read_lyrics_file(&path) {
+                Ok(text) if !text.trim().is_empty() => {
+                    return Ok(Some(Lyrics::parse_lrc(text.trim_start_matches('\u{feff}'))));
+                }
+                Ok(_) => {}
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(source) => return Err(LyricsError { path, source }),
+            }
+        }
+    }
+    for dir in [
+        Some(folder.join("lyrics")),
+        folder.parent().map(|p| p.join("lyrics")),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if let Some(path) = tagged_sidecar(&dir, track)
+            && let Ok(text) = read_lyrics_file(&path)
+            && !text.trim().is_empty()
+        {
+            return Ok(Some(Lyrics::parse_lrc(text.trim_start_matches('\u{feff}'))));
+        }
+    }
+    if let Some(text) = crate::audio::metadata::embedded_lyrics(audio) {
+        return Ok(Some(Lyrics::parse_lrc(text.trim_start_matches('\u{feff}'))));
+    }
+    let path = audio.with_extension("txt");
+    match read_lyrics_file(&path) {
+        Ok(text) => Ok(Some(Lyrics::Plain { text })),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(source) => Err(LyricsError { path, source }),
+    }
 }
 
 fn read_lyrics_file(path: &Path) -> io::Result<String> {
@@ -230,7 +367,10 @@ fn parse_timestamp(tag: &str) -> Option<Duration> {
 
 /// Parse inline `<timestamp>` tags while preserving every untimed character.
 /// Text between tags remains attached to its preceding timestamp segment.
-fn parse_timed_segments(text: &str) -> Option<(String, Vec<SyncedLyricSegment>)> {
+fn parse_timed_segments(
+    text: &str,
+    line_start: Duration,
+) -> Option<(String, Vec<SyncedLyricSegment>)> {
     let mut segments = Vec::new();
     let mut plain_text = String::new();
     let mut current_segment: Option<SyncedLyricSegment> = None;
@@ -255,10 +395,20 @@ fn parse_timed_segments(text: &str) -> Option<(String, Vec<SyncedLyricSegment>)>
                 pending_text.clear();
                 plain_text.push_str(&segment.text);
                 segments.push(segment);
+            } else if !pending_text.trim().is_empty() {
+                // In "[line]first <time>second", the line stamp starts
+                // the leading phrase. It must not move to the second tag.
+                plain_text.push_str(&pending_text);
+                segments.push(SyncedLyricSegment {
+                    timestamp: line_start,
+                    relative_ms: 0,
+                    text: std::mem::take(&mut pending_text),
+                });
             }
 
             current_segment = Some(SyncedLyricSegment {
                 timestamp,
+                relative_ms: 0,
                 text: std::mem::take(&mut pending_text),
             });
         } else {
@@ -341,6 +491,48 @@ mod tests {
     }
 
     #[test]
+    fn dedicated_folder_matches_exact_artist_and_title_and_refuses_ambiguity() {
+        let root = TestDirectory::new();
+        let dir = root.path().join("lyrics");
+        fs::create_dir(&dir).unwrap();
+        let audio = root.path().join("audio.flac");
+        let mut lib = MusicLibrary::new();
+        let id = lib.add_track(
+            &audio,
+            AudioMetadata {
+                artist: Some("A Singer".into()),
+                title: Some("Song".into()),
+                ..Default::default()
+            },
+        );
+        let track = lib.get(id).unwrap();
+        for file in ["Another Singer - Song.lrc", "A Singer_NoSong.lrc"] {
+            fs::write(dir.join(file), "[00:00]Other").unwrap();
+        }
+        assert!(load_lyrics_for_track(track).unwrap().is_none());
+        fs::write(dir.join("A Singer_A_01_song.elrc"), "[00:01.12]Here").unwrap();
+        assert!(
+            load_lyrics_for_track(track)
+                .unwrap()
+                .unwrap()
+                .synced_lines()
+                .is_some()
+        );
+        fs::write(dir.join("A Singer - Song.lrc"), "[00:00]Other").unwrap();
+        assert!(load_lyrics_for_track(track).unwrap().is_none());
+        fs::write(audio.with_extension("lrc.lrc"), "[00:00]Adjacent").unwrap();
+        assert_eq!(
+            load_lyrics_for_track(track)
+                .unwrap()
+                .unwrap()
+                .synced_lines()
+                .unwrap()[0]
+                .text(),
+            "Adjacent"
+        );
+    }
+
+    #[test]
     fn excessive_expansion_keeps_the_original_as_plain_text() {
         let input = format!("{}{}", "[00:01]".repeat(1025), "a".repeat(4096));
         assert_eq!(Lyrics::parse_lrc(&input).plain_text(), Some(input.as_str()));
@@ -360,6 +552,49 @@ mod tests {
         let mut library = MusicLibrary::new();
         let id = library.add_track(path, AudioMetadata::default());
         library.get(id).unwrap().clone()
+    }
+
+    #[test]
+    fn offsets_apply_globally_to_unicode_refrains_and_end_markers() {
+        let l = Lyrics::parse_lrc(
+            "[00:01][00:07]<00:01.10>愛 <00:01.25>गीत<00:01.50>\n[00:09]\n[OFFSET:+250]",
+        );
+        let rows = l.synced_lines().unwrap();
+        assert_eq!(rows[0].timestamp(), Duration::from_millis(750));
+        assert_eq!(
+            rows[0].segment_time(&rows[0].segments()[0]),
+            Duration::from_millis(850)
+        );
+        assert_eq!(
+            rows[1].segment_time(&rows[1].segments()[2]),
+            Duration::from_millis(7250)
+        );
+        assert_eq!(rows[2].text(), "");
+        let early = Lyrics::parse_lrc("[offset:+250]\n[00:00][00:04]<00:00.35>Late");
+        let rows = early.synced_lines().unwrap();
+        assert_eq!(rows[0].timestamp(), Duration::ZERO);
+        assert_eq!(
+            rows[0].segment_time(&rows[0].segments()[0]),
+            Duration::from_millis(100)
+        );
+        assert_eq!(
+            rows[1].segment_time(&rows[1].segments()[0]),
+            Duration::from_millis(4100)
+        );
+        let l = Lyrics::parse_lrc("[offset:-350]\n[00:00]line");
+        assert_eq!(
+            l.synced_lines().unwrap()[0].timestamp(),
+            Duration::from_millis(350)
+        );
+    }
+
+    #[test]
+    fn invalid_offsets_and_reversed_segments_preserve_line_timing() {
+        let l = Lyrics::parse_lrc("[offset:abc]\n[00:01]<00:03>one <00:02>two");
+        let line = &l.synced_lines().unwrap()[0];
+        assert_eq!(line.timestamp(), Duration::from_secs(1));
+        assert_eq!(line.text(), "one two");
+        assert!(line.segments().is_empty());
     }
 
     #[test]
@@ -408,6 +643,17 @@ mod tests {
         assert_eq!(unicode_line.text(), "गीत 音楽");
         assert_eq!(unicode_line.segments()[0].text(), "गीत ");
         assert_eq!(unicode_line.segments()[1].text(), "音楽");
+    }
+
+    #[test]
+    fn leading_phrases_use_the_line_stamp() {
+        let lyrics = Lyrics::parse_lrc("[00:03]開頭 <00:04>ending<00:06>");
+        let line = &lyrics.synced_lines().unwrap()[0];
+        assert_eq!(line.text(), "開頭 ending");
+        assert_eq!(line.segments()[0].text(), "開頭 ");
+        assert_eq!(line.segments()[0].timestamp(), Duration::from_secs(3));
+        assert_eq!(line.segments()[1].timestamp(), Duration::from_secs(4));
+        assert!(line.segments()[2].text().is_empty());
     }
 
     #[test]
@@ -516,5 +762,32 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+}
+
+#[cfg(test)]
+mod generated_inputs {
+    use super::Lyrics;
+    #[test]
+    fn malformed_timestamps_and_unicode_preserve_valid_text_and_order() {
+        let alphabet = [
+            '[', ']', '<', '>', ':', '.', '0', '9', '1', '界', '🎧', '\r', '\n', '\0', '\u{301}',
+        ];
+        let mut seed = 73u32;
+        for i in 0..4096 {
+            let mut s = String::from("[offset:-10]\n[00:00.10]<00:00.11>");
+            for _ in 0..i % 256 {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                s.push(alphabet[seed as usize % alphabet.len()]);
+            }
+            let result = Lyrics::parse_lrc(&s);
+            if let Some(lines) = result.synced_lines() {
+                assert!(
+                    lines
+                        .windows(2)
+                        .all(|pair| pair[0].timestamp() <= pair[1].timestamp())
+                );
+            }
+        }
     }
 }

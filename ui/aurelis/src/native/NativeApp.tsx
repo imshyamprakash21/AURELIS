@@ -1,5 +1,6 @@
-import { useEffect, useMemo, useRef, useState } from "react"
-import Universe from "../Universe"
+import { useCallback, useEffect, useMemo, useRef, useState } from "react"
+import { getCurrentWindow } from "@tauri-apps/api/window"
+import LivingUniverse from "./LivingUniverse"
 import NowPlaying from "../aurelis/NowPlaying"
 import Opening from "../aurelis/Opening"
 import CenterSymbol from "../aurelis/CenterSymbol"
@@ -8,6 +9,17 @@ import { environment, startEnvironment } from "../aurelis/audio"
 import { formatTime, type Track } from "../aurelis/library"
 import { usePlayer } from "./bridge"
 import "./native.css"
+import Listening from "./Listening"
+import Laboratory from "./Laboratory"
+import "./studio.css"
+import LibraryPanel,{restoreType,type Panel} from "./LibraryPanel"
+import "./refinement.css"
+import "./founder.css"
+import Atlas from "./Atlas"
+import type {Scope} from "./gravity"
+import type {Entry} from "./atlasRows"
+
+const playerWindow=getCurrentWindow()
 
 type Screen = "intro" | "universe" | "nowPlaying" | "library" | "dna" | "analysis"
 const nav = [
@@ -17,35 +29,16 @@ const nav = [
   ["analysis", "Analysis"],
 ] as const
 
-function Ranking({ label, rows }: { label: string; rows: [string, number][] }) {
-  return (
-    <div className="an-orbits native-ranking">
-      <h2 className="tiny-label">{label.toUpperCase()}</h2>
-      {!rows.length && <p>No recorded starts for this group.</p>}
-      {rows.map(([name, count], i) => (
-        <div className="an-row" key={i}>
-          <span className="an-rank">{i + 1}</span>
-          <span className="an-name" title={name}>
-            {name}
-          </span>
-          <span className="an-bar">
-            <i
-              style={{
-                width: `${(100 * count) / rows[0][1]}%`,
-                background: "#e9c3a0",
-              }}
-            />
-          </span>
-          <span className="an-num">{count}</span>
-        </div>
-      ))}
-    </div>
-  )
-}
-
 export default function NativeApp() {
+  const [screen, setScreen] = useState<Screen>("intro")
+  const [explore,setExplore]=useState("")
   const {
+    collection,
+    sky,
+    covers,
     history,
+    lab,
+    privacy,
     state,
     track,
     library,
@@ -58,11 +51,42 @@ export default function NativeApp() {
     query,
     setQuery,
     list,
-  } = usePlayer()
-  const [screen, setScreen] = useState<Screen>("intro")
+  } = usePlayer(screen==="dna")
   const [forming, setForming] = useState(false)
   const [arrived, setArrived] = useState(false)
+  const [panel,setPanel]=useState<Panel|null>(null)
+  function show(section:Panel["section"],song=track){
+    setMenu(false)
+    setError("")
+    setPanel({section,song:song?.native?{index:song.native.index,title:song.title}:undefined})
+  }
+  useEffect(()=>setPanel(null),[library.generation])
   const [menu, setMenu] = useState(false)
+  const menuButton = useRef<HTMLButtonElement>(null)
+  const popover = useRef<HTMLDivElement>(null)
+  useEffect(() => {
+    if (!menu) return
+    const outside = (e: Event) => {
+      if (e.target instanceof Node && !popover.current?.contains(e.target) &&
+          !menuButton.current?.contains(e.target)) setMenu(false)
+    }
+    const dismiss = (e: KeyboardEvent) => {
+      if (e.key !== "Escape") return
+      e.preventDefault()
+      e.stopPropagation()
+      setMenu(false)
+      menuButton.current?.focus()
+    }
+    document.addEventListener("pointerdown", outside, true)
+    document.addEventListener("focusin", outside, true)
+    window.addEventListener("keydown", dismiss, true)
+    return () => {
+      document.removeEventListener("pointerdown", outside, true)
+      document.removeEventListener("focusin", outside, true)
+      window.removeEventListener("keydown", dismiss, true)
+    }
+  }, [menu])
+  const [locate,setLocate]=useState<Scope>()
   const [offsets, setOffsets] = useState<number[]>([])
   const lastSwipe = useRef(0)
   const shell = useRef<HTMLElement>(null)
@@ -70,8 +94,8 @@ export default function NativeApp() {
   const busy = choosing || library.scanning
   const playing = state.status === "playing"
   const active = playing || state.status === "paused"
-  const canPrev = (state.index ?? 0) > 0
-  const canNext = (state.index ?? 0) + 1 < library.count
+  const canPrev = (state.cursor ?? 0) > 0
+  const canNext = (state.cursor ?? 0) + 1 < state.queueLength
   const volume = Math.round(state.volume * 100)
   const duration = state.duration ?? track?.duration ?? 0
   const current = useMemo(
@@ -79,25 +103,19 @@ export default function NativeApp() {
       track && duration !== track.duration ? { ...track, duration } : track,
     [track, duration],
   )
-  // Bound pairwise orbit layout. Search and pagination cover the entire collection.
-  const orbit = useMemo(
-    () =>
-      current
-        ? [
-            current,
-            ...page.songs.filter((t) => t.id !== current.id).slice(0, 8),
-          ]
-        : [],
-    [current, page.songs],
-  )
-  const visit = (to: Screen) => {
+  const visit = useCallback((to: Screen) => {
     setMenu(false)
     setArrived(false)
     setScreen(to)
+    setLocate(undefined)
+    setExplore("")
     setQuery("")
     setOffsets([])
     if (!query && offsets.length) void list(0, "")
-  }
+  }, [list, offsets.length, query, setQuery])
+  const locateInSky=useCallback((e:Entry)=>{visit("universe");setLocate({kind:"track",index:e.index,name:e.name})},[visit])
+  const playIndex=useCallback((index:number)=>{void control({type:"play",index});visit("nowPlaying")},[control,visit])
+  const openPlaying = useCallback(() => visit("nowPlaying"), [visit])
   const select = (t: Track) => {
     setError("")
     void control({ type: "play", index: t.native!.index })
@@ -120,8 +138,16 @@ export default function NativeApp() {
   }
 
   useEffect(() => {
+    restoreType()
     startEnvironment(() => shell.current)
   }, [])
+  // Let the last opening transition finish, then stop applying its stagger
+  // to new planets as the user searches or explores.
+  useEffect(() => {
+    if (!arrived) return
+    const timer = window.setTimeout(() => setArrived(false), 1200)
+    return () => clearTimeout(timer)
+  }, [arrived])
   useEffect(() => {
     if (track) environment.setTrack(track)
   }, [track])
@@ -131,18 +157,26 @@ export default function NativeApp() {
   useEffect(() => {
     const key = (e: KeyboardEvent) => {
       if (
-        intro ||
+        panel || menu || intro ||
         e.defaultPrevented ||
         e.target instanceof HTMLInputElement ||
+        e.target instanceof HTMLSelectElement ||
         e.metaKey ||
         e.ctrlKey ||
         e.altKey
       )
         return
       const k = e.key.toLowerCase()
-      if (k === " " && !(e.target instanceof HTMLButtonElement)) {
+      // Handle Space on keydown even after a click leaves the play button focused.
+      if (
+        k === " " &&
+        (!(e.target instanceof HTMLButtonElement) ||
+          e.target.classList.contains("ctl-play"))
+      ) {
         e.preventDefault()
         if (!e.repeat) toggle()
+      } else if (screen === "universe" && (k.startsWith("arrow") || k === "escape")) {
+        return
       } else if (k === "arrowleft" || k === "arrowright") {
         if (active) {
           e.preventDefault()
@@ -163,7 +197,8 @@ export default function NativeApp() {
   useEffect(() => {
     const wheel = (event: WheelEvent) => {
       if (
-        !active ||
+        panel || menu || !active ||
+        screen === "universe" ||
         intro ||
         event.ctrlKey ||
         Math.abs(event.deltaX) < 6 ||
@@ -187,6 +222,7 @@ export default function NativeApp() {
       disabled={busy}
       onClick={() => {
         setMenu(false)
+        setArrived(false)
         void choose()
       }}
     >
@@ -197,7 +233,7 @@ export default function NativeApp() {
           : "Choose folder"}
     </button>
   )
-  const empty = !track && !intro
+  const empty = !track && !intro && !(screen==="dna" && library.generation)
   return (
     <main
       ref={shell}
@@ -273,6 +309,8 @@ export default function NativeApp() {
             {volume}%
           </label>
           <button
+            ref={menuButton}
+            aria-controls={menu ? "environment-menu" : undefined}
             className="menu-button"
             aria-label="Environment menu"
             aria-expanded={menu}
@@ -281,7 +319,12 @@ export default function NativeApp() {
             •••
           </button>
           {menu && (
-            <div className="menu">
+            <div ref={popover} className="menu" id="environment-menu">
+              <button onClick={()=>show("settings")}>Settings</button>
+              {library.generation>0 && <>
+                <button onClick={()=>show("queue")}>Play queue</button>
+                <button onClick={()=>show("playlists")}>Playlists</button>
+              </>}
               {folder}
               <button
                 onClick={() => {
@@ -308,20 +351,26 @@ export default function NativeApp() {
           {folder}
         </section>
       )}
-      {track && (screen === "universe" || (intro && forming)) && (
-        <Universe
+      {track && (screen === "universe" || screen === "nowPlaying" || (intro && forming)) && (
+        <LivingUniverse
+          covered={screen === "nowPlaying"}
+          initialQuery={explore}
+          locate={locate}
           status={state.status}
           key={library.generation}
           track={track}
-          tracks={orbit}
+          sky={sky}
+          covers={covers}
+          control={control}
           total={library.count}
-          playing={playing}
-          onPlay={select}
-          onOpen={open}
-          onQuery={setQuery}
+          onOpen={openPlaying}
         />
       )}
-      {track && screen === "library" && (
+      {track && screen==="library" && sky && <Atlas key={library.generation} rows={sky.rows} covers={covers} active={state.index}
+        control={control} manage={setPanel} locate={locateInSky}
+        play={playIndex}/>}
+      {track && screen==="library" && !sky && !error && <section className="studio"><div className="sheet6">Mapping your library…</div></section>}
+      {track && screen === "library" && !sky && !!error && (
         <section className="analysis-view native-library">
           <div className="view-heading">
             <span className="tiny-label">{library.count} LOCAL TRACKS</span>
@@ -329,6 +378,8 @@ export default function NativeApp() {
           </div>
           <div className="native-tools">
             {folder}
+            <button className="player-link" onClick={()=>show("queue")}>Play queue</button>
+            <button className="player-link" onClick={()=>show("playlists")}>Playlists</button>
             <input
               type="search"
               aria-label="Search library"
@@ -342,8 +393,8 @@ export default function NativeApp() {
             <p role="status">No tracks match this search.</p>
           )}
           {page.songs.map((t) => (
+            <div className="song7" key={t.id}>
             <button
-              key={t.id}
               className="native-row"
               aria-current={t.native!.index === state.index}
               title={`${t.title} · ${t.artist} · ${t.album}`}
@@ -355,6 +406,9 @@ export default function NativeApp() {
               <span>{t.format.codec}</span>
               <time>{t.duration ? formatTime(t.duration) : "—"}</time>
             </button>
+            <button aria-label={"Queue "+t.title} title="Add to queue" onClick={()=>show("queue",t)}>Queue</button>
+            <button aria-label={"Collect "+t.title} title="Add to playlist" onClick={()=>show("playlists",t)}>Playlist</button>
+            </div>
           ))}
           <div className="native-tools">
             {!!offsets.length && (
@@ -384,70 +438,41 @@ export default function NativeApp() {
       )}
       {current && screen === "nowPlaying" && (
         <NowPlaying
+          importLyrics={text=>void control({type:"importLyrics",index:current.native!.index,text})}
           track={current}
           playing={playing}
           elapsed={state.elapsed}
           output={{
             engine: "native",
-            device: null,
+            device: state.device,
+            channels: state.channels,
             sampleRate: state.rate,
             mode: null,
             bitPerfect: null,
-            dsp: [],
+            dsp: state.rate && current.format.sampleRate && state.rate !== current.format.sampleRate ? ["Resampling"] : [],
             volume: state.volume,
           }}
           canSeek={active}
           canPrev={canPrev}
           canNext={canNext}
+          windowControl={playerWindow}
+          onVolume={value => void control({ type: "volume", value })}
           onToggle={toggle}
           onSeek={seek}
           onBack={() => visit("universe")}
           onPrev={() => void control({ type: "previous" })}
-          onNext={() =>
-            void control(
-              state.index === null
-                ? { type: "play", index: 1 }
-                : { type: "next" },
-            )
-          }
+          onNext={()=>void control({type:"next"})}
         />
       )}
-      {track && (screen === "dna" || screen === "analysis") && (
-        <section className="analysis-view">
-          <div className="view-heading">
-            <span className="tiny-label">
-              LOCAL HISTORY · RETAINED PLAY STARTS
-            </span>
-            <h1>{screen === "dna" ? "Listening DNA" : "Analysis"}</h1>
-          </div>
-          <dl className="readout">
-            {" "}
-            {[
-              ["Play starts", state.starts],
-              ["Tracks", state.unique],
-              ["Artist labels", state.artists],
-              ["Repeat starts", state.repeats],
-            ].map(([k, v]) => (
-              <div key={k}>
-                <dt>{k}</dt>
-                <dd>{v}</dd>
-              </div>
-            ))}
-          </dl>
-          <p>Saved history can use folder names when artist tags are missing.</p>
-          {screen === "dna" ? (
-            <>
-              <Ranking label="Top artist labels" rows={history.artists} />
-              <Ranking label="Genre tags" rows={history.genres} />
-            </>
-          ) : (
-            <Ranking label="Most played tracks" rows={history.tracks} />
-          )}
-        </section>
-      )}
+      {!!library.generation && screen==="dna" && <Listening
+        key={library.generation} history={history} privacy={privacy} liveMs={state.liveMs} control={control}
+        play={playIndex}
+        explore={name=>{visit("universe");setExplore(name)}}/>}
+      {current && screen==="analysis" && <Laboratory key={current.id}
+        track={current} state={state} control={control} result={lab} seek={active && duration?seek:undefined}/>}
       <CenterSymbol
-        visible={intro || screen === "universe" || empty}
-        interactive={screen === "universe" && !!track}
+        visible={(intro || screen === "universe" || empty) && !panel}
+        interactive={screen === "universe" && !!track && !panel}
         playing={playing}
         onOpen={() => visit("nowPlaying")}
       />
@@ -460,7 +485,11 @@ export default function NativeApp() {
           }}
         />
       )}
-      {error && (
+      {panel && <LibraryPanel panel={panel} close={()=>setPanel(null)} page={collection} control={control}
+        state={state} busy={busy} count={library.count} loaded={!!library.generation}
+        choose={()=>{setPanel(null);void choose()}} review={()=>{setPanel(null);visit("dna")}}
+        privacy={privacy} error={error} dismiss={()=>setError("")}/>}
+      {error && !panel && (
         <div role="alert" className="native-error">
           {error}
           <button onClick={() => setError("")}>Dismiss</button>

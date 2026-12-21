@@ -1,0 +1,126 @@
+.living { --margin:4.6vw; }
+.living .orbit-field {isolation:isolate}
+.living .orbit-core {grid-template-columns:100%;grid-template-rows:100%}
+/* Change opacity on a cached layer instead of rerasterising large gradients with each audio frame. */
+.native.view-universe .ambient-core {
+  background:radial-gradient(circle,color-mix(in srgb,var(--env-mid) 18%,transparent),transparent 58%);
+  opacity:calc(.56 + var(--energy) * .44); will-change:transform,opacity
+}
+.living .orbit-atmosphere {
+  background:radial-gradient(circle,color-mix(in srgb,var(--env-mid) 22%,transparent),transparent 62%);
+  opacity:calc(.46 + var(--energy) * .4); will-change:transform,opacity
+}
+.native.view-universe .living {animation-fill-mode:backwards}
+.living .sky-caption {will-change:transform,opacity}
+.living .sky-caption strong {font-weight:450}
+.living .field-intro { top:85px;left:var(--margin);width:27vw;pointer-events:none }
+.living .field-intro p { margin:6px 0 3px }
+.living .field-intro small,.living .tiny-label { color:#adb0b6; font-size:9px }
+.living .field-intro :is(p,small),.living .emergence-copy :is(h2,.tiny-label,p),.sky-caption>*,.sky-list :is(strong,small),#sky-results p {
+  display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap
+}
+.living .orbit-search { top:85px;right:var(--margin);width:min(284px,26vw) }
+.living .orbit-search input { padding-right:26px; border-bottom-color:#ffffff38 }
+.living .orbit-search input::placeholder { color:#a1a1a8 }
+.living .orbit-search input:focus {border-color:var(--env-light)}
+.living button:not(.planet) { border:0; background:none; color:#c4c5cc }
+.living button:not(.planet):hover,.living .sky-list .selected strong {color:var(--env-light)}
+.living button:disabled {opacity:.35;cursor:default}
+.living button:focus-visible {outline:1px solid var(--env-light);outline-offset:4px}
+.sky-clear {position:absolute;right:0;top:20px;font-size:19px;padding:0 5px}
+#sky-results { background:linear-gradient(90deg,#09090ac9,#08080955); font-size:11px }
+#sky-results p {padding:12px 0 6px;color:#bdc0c5}
+.sky-list {max-height:calc(100vh - 296px);overflow:auto;scrollbar-width:thin;scrollbar-color:#ffffff30 transparent}
+.sky-list>div,.sky-pages {display:flex;align-items:center;justify-content:space-between;border-bottom:1px solid #ffffff10}
+.sky-list button:first-child { text-align:left;min-width:0;flex:1;padding:6px 6px 6px 2px }
+.sky-list button:last-child {font-size:18px;padding:8px}
+.sky-list strong {font:400 13px var(--display);color:#ece8e2}
+.sky-list small {margin-top:1px;color:#b7b6bb;font-size:10px}
+.sky-list>div:hover,.sky-list .selected { background:linear-gradient(90deg,#ffffff0d,transparent) }
+.sky-pages {color:#a9acb2;border:none;padding:10px 0}
+.living .sky-dust {position:absolute;inset:0;pointer-events:none;width:100%;height:100%}
+.living .orbit-core {left:50%;top:50%;transform:translate(-50%,-50%)}
+.living .orbit-core .center-glow {transform:none;opacity:calc(.66 + var(--energy) * .25)}
+.living .planet {visibility:hidden}
+.living .planet.is-current .planet-body {box-shadow:0 0 0 1px var(--env-light),0 0 0 5px #ffffff10,0 0 30px color-mix(in srgb,var(--env-light) 25%,transparent)}
+.living .planet.is-focused .planet-body {outline:1px solid var(--env-light);outline-offset:6px}
+.living .planet.is-retired {opacity:0!important;pointer-events:none;transition:opacity .36s ease-out;animation:none}
+.living .bare-world {position:absolute;inset:0;background:radial-gradient(circle at 35% 30%,var(--object-color),var(--deep) 70%)}
+.living .planet-genre .planet-body {box-shadow:none}
+.genre-mist {position:absolute;inset:-12px;border-radius:100%;background:radial-gradient(ellipse,color-mix(in srgb,var(--object-color) 30%,transparent),transparent 70%);transform:rotate(-25deg)}
+.genre-mist:before {content:"";position:absolute;inset:-45px -82px;pointer-events:none;background:radial-gradient(ellipse,color-mix(in srgb,var(--object-color) 13%,transparent),transparent 68%)}
+.genre-mist i {position:absolute;left:50%;top:50%;width:3px;height:3px;background:var(--object-color);box-shadow:0 0 9px var(--object-color);border-radius:50%}
+.genre-mist i:nth-child(2){left:35%;top:54%;opacity:.7}
+.genre-mist i:nth-child(3){left:65%;top:44%;opacity:.65}
+.sky-caption {position:absolute;left:0;top:0;opacity:0;width:144px;text-align:center;pointer-events:none;z-index:310;transition:opacity .18s;text-shadow:0 1px 4px #030405}
+.sky-caption strong {color:#eeeef0;font:400 12px/16px var(--display)}
+.sky-caption small {color:#b3b7c1;font:400 9px/15px var(--ui);letter-spacing:.05em}
+.living .emergence {left:var(--margin);bottom:18px;width:53vw;max-width:570px;animation:emerge .28s ease-out both}
+.living .emergence-copy {min-width:0}
+.living .emergence-copy h2 {margin:4px 0;font-size:19px}
+.living .emergence-copy .emergence-relation {margin-top:4px;color:#b7b8c0}
+.living .emergence-actions {margin-top:8px}
+.living .emergence-actions button {font-size:11px;letter-spacing:.04em;padding:3px 0}
+.sky-legend,.sky-camera {position:absolute;bottom:25px;z-index:30;font-size:11px;letter-spacing:.04em;color:#dbdad8}
+.sky-legend {left:var(--margin);pointer-events:none}
+.sky-legend small {display:block;font-size:10px;margin-top:6px;color:#a5a8b0}
+.sky-camera {right:var(--margin);display:flex;gap:13px;align-items:center}
+.sky-camera button {padding:6px;font-size:11px}
+.sky-camera button:first-child {margin-right:8px;letter-spacing:.06em}
+.sky-camera button:nth-child(even) {font-size:18px}
+@media(prefers-reduced-motion:reduce) {
+  .living * {animation:none!important; transition:none!important}
+}
+
+/* In a full library, show recognizable upright sleeves edge-to-edge.
+   A gentle highlight and dark limb keep the sphere readable. */
+.native .living .whole-library .planet-surface .cover {
+  --s:var(--size);transform:translate(-50%,-50%);filter:none
+}
+.native .living .whole-library .planet-body{box-shadow:0 3px 8px #000a,0 0 9px color-mix(in srgb,var(--object-color) 17%,transparent)}
+.native .living .whole-library .planet.is-current .planet-body{box-shadow:0 0 0 1.7px #f6d5a6,0 0 0 4px #ebbd8726,0 0 25px #ffdfac70}
+.native .living .whole-library .planet::before{width:calc(var(--size) + 3px);height:calc(var(--size) + 3px)}
+.native .living .whole-library .planet:not(.is-focused):not(.is-current):not(:hover) .planet-aura{display:none}
+.native .living .whole-library .planet-ring{width:155%}
+.native .living .bare-world{background:radial-gradient(ellipse at 35% 24%,#fff3,transparent 62%),linear-gradient(155deg,hsl(var(--planet-hue) 30% 60%),hsl(var(--planet-hue) 32% 32%) 41%,hsl(var(--planet-hue) 35% 46%) 48%,hsl(var(--planet-hue) 32% 24%) 67%,#151521)}
+.native .living .orbit-tip{z-index:450}
+
+.native .living .whole-library .bare-world{display:grid;place-items:center;color:#fff;font:500 21px/1 Georgia,serif;text-shadow:0 1px 3px #0008}
+
+.native.view-universe :is(.center-symbol, .orbit-core, .orbit-atmosphere) {
+  translate: var(--orbit-x,0px) var(--orbit-y,0px)
+}
+.native .living .whole-library .is-featured:not(.is-current) .planet-body {
+  box-shadow:0 0 0 1px #f4dfb977,0 0 13px color-mix(in srgb,var(--object-color) 38%,transparent)
+}
+.native .living .recording-surface {
+  overflow:hidden;
+  background:var(--deep);
+}
+.native .living .recording-surface img {
+  display:block;
+  width:100%;
+  height:100%;
+  object-fit:cover;
+  pointer-events:none;
+}
+.native .living .recording-surface::after {
+  content:"";
+  position:absolute;
+  inset:0;
+  z-index:1;
+  opacity:calc(1 - var(--hov) * .23 - var(--spec) * .04);
+  border-radius:50%;
+}
+.native .living .whole-library .planet-track.is-hover .planet-body {
+  box-shadow:0 0 18px color-mix(in srgb,var(--object-color) 47%,transparent);
+}
+.native .living .whole-library .planet-shade,
+.native .living .whole-library .recording-surface::after {
+  background:radial-gradient(circle at 34% 25%,#fff4,transparent 34%,#080b130c 51%,#02040a80 71%,#010205c9);
+  box-shadow:inset 1px 1px 1px #fffa,inset -2px -3px 5px #0004
+}
+.native .living .whole-library .planet.is-focused .planet-body {
+  outline:1.5px solid var(--env-light);
+  outline-offset:2px
+}

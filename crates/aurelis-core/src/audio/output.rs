@@ -10,7 +10,7 @@ use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 
 use super::{
     ring_buffer::AudioRingBuffer,
-    spectrum::{SpectrumProcessor, SpectrumShared},
+    spectrum::{OutputConfiguration, SpectrumProcessor, SpectrumShared, SpectrumTap},
     types::AudioSpec,
 };
 
@@ -35,7 +35,7 @@ struct OutputCallbackState {
 }
 
 struct OutputAnalysis<'a> {
-    spectrum_buffer: Option<&'a AudioRingBuffer>,
+    spectrum_buffer: Option<&'a SpectrumTap>,
     volume: &'a AtomicU32,
     current_volume: &'a mut f32,
 }
@@ -196,13 +196,15 @@ impl AudioOutput {
 
         let buffer = Arc::new(AudioRingBuffer::new(262_144));
 
-        let (callback_spectrum_buffer, spectrum_processor) = if let Some(spectrum) = spectrum {
-            let (processor, analysis_buffer) =
-                SpectrumProcessor::start(device_spec.sample_rate, spectrum)?;
-            (Some(analysis_buffer), Some(processor))
-        } else {
-            (None, None)
-        };
+        // A visualization thread failure must never prevent audio playback.
+        let (callback_spectrum_buffer, spectrum_processor) = spectrum
+            .as_ref()
+            .and_then(|shared| {
+                SpectrumProcessor::start(device_spec.sample_rate, shared.clone()).ok()
+            })
+            .map_or((None, None), |(processor, tap)| {
+                (Some(tap), Some(processor))
+            });
 
         let callback_buffer = Arc::clone(&buffer);
         let callback_played_frames = Arc::clone(&played_frames);
@@ -252,6 +254,13 @@ impl AudioOutput {
         };
 
         stream.play()?;
+        if let Some(shared) = spectrum {
+            let description = device.description().ok().map(|d| d.name().to_owned());
+            *shared.output.lock().unwrap_or_else(|e| e.into_inner()) = Some(OutputConfiguration {
+                spec: device_spec,
+                device: description,
+            });
+        }
         callback_state.playing.store(true, Ordering::SeqCst);
 
         Ok(Self {
@@ -323,6 +332,9 @@ impl AudioOutput {
 
         self.callback_state.wait_until_idle();
         self.buffer.clear();
+        if let Some(analyzer) = &self._spectrum_processor {
+            analyzer.reset();
+        }
 
         Ok(())
     }
@@ -354,7 +366,7 @@ impl AudioOutput {
 /// tens of milliseconds long, so waiting a few milliseconds costs nothing.
 /// Spinning instead (`yield_now` in a loop) keeps a whole CPU core busy for
 /// the entire track, because the producer is always faster than real time.
-const PUSH_RETRY_DELAY: Duration = Duration::from_millis(2);
+pub(super) const PUSH_RETRY_DELAY: Duration = Duration::from_millis(2);
 // Some drivers stop delivering callbacks without reporting a stream error.
 pub(super) const OUTPUT_STALL_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -492,7 +504,7 @@ fn fill_output_with_analysis(
         }
 
         if let Some(spectrum_buffer) = analysis.spectrum_buffer {
-            let _ = spectrum_buffer.push_mono_downmix(&output[..read], channels);
+            spectrum_buffer.capture(&output[..read], channels);
         }
     }
 
@@ -582,7 +594,7 @@ mod tests {
     #[test]
     fn callback_captures_only_consumed_output_pcm_for_spectrum_analysis() {
         let output_buffer = Arc::new(AudioRingBuffer::new(16));
-        let analysis_buffer = AudioRingBuffer::new(16);
+        let analysis_buffer = SpectrumTap::new();
         let played_frames = AtomicU64::new(0);
         let volume = AtomicU32::new(1.0_f32.to_bits());
         let mut current_volume = 1.0;
@@ -605,16 +617,16 @@ mod tests {
             );
         }
 
-        let mut analyzed = [0.0; 2];
-        assert_eq!(analysis_buffer.pop(&mut analyzed), 2);
-        assert_eq!(analyzed, [0.5, -0.5]);
+        let mut analyzed = [0.0; 4];
+        assert_eq!(analysis_buffer.ring.pop(&mut analyzed), 4);
+        assert_eq!(analyzed, [0.25, 0.75, -0.25, -0.75]);
         assert_eq!(played_frames.load(Ordering::Relaxed), 2);
     }
 
     #[test]
     fn callback_scales_output_and_spectrum_with_the_selected_volume() {
         let output_buffer = Arc::new(AudioRingBuffer::new(16));
-        let analysis_buffer = AudioRingBuffer::new(16);
+        let analysis_buffer = SpectrumTap::new();
         let played_frames = AtomicU64::new(0);
         let volume = AtomicU32::new(0.5_f32.to_bits());
         let mut current_volume = 0.5;
@@ -638,9 +650,9 @@ mod tests {
         }
 
         assert_eq!(output, [0.125, 0.375, -0.125, -0.375]);
-        let mut analyzed = [0.0; 2];
-        assert_eq!(analysis_buffer.pop(&mut analyzed), 2);
-        assert_eq!(analyzed, [0.25, -0.25]);
+        let mut analyzed = [0.0; 4];
+        assert_eq!(analysis_buffer.ring.pop(&mut analyzed), 4);
+        assert_eq!(analyzed, output);
     }
 
     #[test]

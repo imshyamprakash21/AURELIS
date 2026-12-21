@@ -35,3 +35,31 @@ export function lineAt(lines: LyricLine[], time: number) {
   while (lo <= hi) { const mid = (lo + hi) >> 1; if (lines[mid].time <= time) { found = mid; lo = mid + 1; } else hi = mid - 1; }
   return found;
 }
+
+export type NativeLine = { time: number; text: string; segments: [number, string][] };
+
+// Rust has already parsed tags, expanded refrains and applied global offsets.
+// Only real stamp boundaries can advance a word. An empty final tag marks a rest.
+export function timed(lines: NativeLine[], duration: number): LyricLine[] {
+  const result: LyricLine[] = [];
+  for (let i = 0; i < lines.length; ++i) {
+    const { time, text, segments } = lines[i];
+    const next = lines[i + 1]?.time ?? (duration > time ? duration : Infinity);
+    const last = segments.at(-1);
+    const end = last && !last[1].trim() && last[0] > time ? Math.min(next, last[0]) : next;
+    const words: LyricWord[] = [];
+    for (let k = 0; k < segments.length; ++k) {
+      const [stamp, body] = segments[k];
+      if (body) words.push({ time: stamp, text: body, end: Math.min(end, segments[k + 1]?.[0] ?? end) });
+    }
+    result.push({ time, text, end, words: words.length ? words : undefined });
+    if (end < next) result.push({ time: end, text: "", end: next });
+  }
+  return result;
+}
+
+export function wordProgress(word: LyricWord, now: number) {
+  if (now < word.time) return 0;
+  if (!Number.isFinite(word.end) || word.end <= word.time) return 1;
+  return Math.min(1, (now - word.time) / (word.end - word.time));
+}

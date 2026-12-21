@@ -15,8 +15,8 @@ pub use artwork_visual::{
 };
 pub use grouping::{Album, Artist};
 pub use listening_history::{
-    ArtistPlayCount, GenrePlayCount, ListeningAnalytics, ListeningDNA, ListeningHistory,
-    ListeningPlay, TrackPlayCount,
+    ArtistPlayCount, GenrePlayCount, HistoryStore, ListeningAnalytics, ListeningDNA,
+    ListeningHistory, ListeningPlay, Outcome, Session, TrackPlayCount,
 };
 pub use lyrics::{Lyrics, LyricsError, SyncedLyricLine, SyncedLyricSegment, load_lyrics_for_track};
 pub use playlist::{Playlist, PlaylistCollection, PlaylistError, PlaylistId, PlaylistTrack};
@@ -46,6 +46,7 @@ pub struct MusicLibrary {
     by_id: BTreeMap<TrackId, usize>,
     by_path: BTreeMap<Arc<Path>, usize>,
     next_id: u64,
+    previous_index_max: Option<u64>,
 }
 
 impl MusicLibrary {
@@ -56,6 +57,7 @@ impl MusicLibrary {
             by_id: BTreeMap::new(),
             by_path: BTreeMap::new(),
             next_id: 1,
+            previous_index_max: None,
         }
     }
 
@@ -108,6 +110,12 @@ impl MusicLibrary {
     /// Current position in [`Self::iter`] order. A rescan can change positions.
     pub fn index_of(&self, id: TrackId) -> Option<usize> {
         self.by_id.get(&id).copied()
+    }
+
+    /// Only a validated prior index establishes which files were added this scan.
+    pub fn newly_indexed(&self, id: TrackId) -> bool {
+        self.previous_index_max
+            .is_some_and(|max| id.value() > max && self.by_id.contains_key(&id))
     }
 
     /// Find a track by its library-assigned ID.

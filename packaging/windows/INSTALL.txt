@@ -1,0 +1,16 @@
+AURELIS Universe 0.1.3 | Private x64 candidate | Unsigned
+Keep this kit private. Verify hashes against the separately supplied SHA256SUMS.txt.
+Close AURELIS before installing, upgrading or removing it.
+
+1. Windows 11 normally has WebView2. If it is absent, verify Microsoft's
+   signature and run MicrosoftEdgeWebView2RuntimeInstallerX64.exe first.
+2. Open the AURELIS MSI. It installs for the current user only.
+3. Start AURELIS Universe from the Start menu. Choose your music folder.
+
+The MSI does not manage any library, cache, history, playlist or WebView profile.
+Keep music folders separate from the program directory.
+To remove, use Settings > Apps > Installed apps. For a downgrade, remove the
+newer build first, then install your trusted earlier MSI or run the backup
+executable. Retain a separate copy of your data before changing versions.
+This does not revert user data formats. Do not uninstall the shared WebView2 runtime.
+Do not bypass Windows security warnings or policies.
